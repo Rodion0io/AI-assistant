@@ -4,7 +4,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import asdict
 
-from .contracts import AgentRequest, Message, MessageRole, ToolCall
+from .contracts import AgentRequest, Message, MessageRole, ToolCall, ToolDefinition, ToolResult
 
 
 class ContextError(ValueError):
@@ -76,6 +76,7 @@ def build_context(
     history: Sequence[Message],
     messages: Sequence[Message],
     max_context_chars: int,
+    tools: Sequence[ToolDefinition] = (),
 ) -> tuple[Message, ...]:
     """Budget the serialized message representation, not an estimated token count."""
     context = (
@@ -86,6 +87,25 @@ def build_context(
     serialized = json.dumps(
         [asdict(message) for message in context], ensure_ascii=False, separators=(",", ":")
     )
-    if len(serialized) > max_context_chars:
+    size = len(serialized)
+    if tools:
+        size += len(
+            json.dumps(
+                [asdict(tool) for tool in tools],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        )
+    if size > max_context_chars:
         raise ContextError("context_limit", "Context exceeds max_context_chars.")
     return context
+
+
+def tool_result_message(result: ToolResult) -> Message:
+    """Keep tool output in an explicit data envelope under the tool role."""
+    return Message(
+        MessageRole.TOOL,
+        json.dumps(asdict(result), ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+        tool_call_id=result.tool_call_id,
+    )

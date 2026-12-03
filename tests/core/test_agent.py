@@ -382,14 +382,16 @@ async def test_malformed_llm_response(case: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_calls_fail_explicitly_without_persisting_an_unpaired_call() -> None:
+async def test_last_iteration_does_not_persist_or_execute_an_unpaired_call() -> None:
     response = LLMResponse(
         Message(MessageRole.ASSISTANT, tool_calls=(ToolCall("call", "read", "{}"),)),
         FinishReason.TOOL_CALLS,
     )
     store, llm = ControlledHistory(), ControlledLLM(response)
-    result = await make_agent(store=store, llm=llm).run(request())
-    assert error_code(result) == "tool_calls_not_supported"
+    result = await make_agent(
+        store=store, llm=llm, config=AgentConfig("model", max_iterations=1)
+    ).run(request())
+    assert error_code(result) == "iteration_limit"
     assert store.commits["task"][1] == (Message(MessageRole.USER, "hello"),)
     assert len(llm.requests) == 1
 

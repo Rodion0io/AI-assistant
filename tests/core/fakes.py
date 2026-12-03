@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import PurePosixPath
 
@@ -174,3 +174,64 @@ class StubAgent:
 
     async def run(self, request: AgentRequest) -> AgentResult:
         return AgentResult(request.task_id, AgentStatus.COMPLETED, "stub response")
+
+
+class FakeTool:
+    """Tool double with only in-memory effects and an optional test coroutine."""
+
+    def __init__(self, name: str = "echo", *, binding: WorkspaceBinding | None = None) -> None:
+        self.name = name
+        self.schema: dict[str, JsonValue] = {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        }
+        self.binding = binding
+        self.calls: list[tuple[dict[str, JsonValue], ToolContext]] = []
+        self.handler: (
+            Callable[[Mapping[str, JsonValue], ToolContext], Awaitable[ToolResult]] | None
+        ) = None
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(self.name, "In-memory test tool.", self.schema)
+
+    @property
+    def workspace_binding(self) -> WorkspaceBinding | None:
+        return self.binding
+
+    async def execute(
+        self,
+        arguments: Mapping[str, JsonValue],
+        context: ToolContext,
+    ) -> ToolResult:
+        if self.binding is not None:
+            self.binding.require_match(context)
+        self.calls.append((deepcopy(dict(arguments)), context))
+        if self.handler is not None:
+            return await self.handler(arguments, context)
+        return ToolResult(context.tool_call_id, True, str(arguments["text"]))
+
+
+class ScriptedLLMClient(FakeLLMClient):
+    """One deterministic response per model request; no real service involved."""
+
+    def __init__(self, responses: Sequence[LLMResponse]) -> None:
+        if not responses:
+            raise ValueError("a test script requires at least one response")
+        super().__init__(responses[0])
+        self.responses = tuple(responses)
+
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str,
+    ) -> LLMResponse:
+        index = len(self.requests)
+        if index >= len(self.responses):
+            raise AssertionError("LLM test script exhausted")
+        self.response = self.responses[index]
+        return await super().complete(messages, tools, model=model)
