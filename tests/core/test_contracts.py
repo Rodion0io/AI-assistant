@@ -285,7 +285,7 @@ async def test_structural_interfaces_accept_test_doubles() -> None:
 
 @pytest.mark.asyncio
 async def test_final_save_has_independent_timeout_and_propagates_cancellation() -> None:
-    """Contract exercise only: no production cancellation handling exists yet."""
+    """Contract-only exercise; actual cancellation tests live in test_agent.py."""
     started = asyncio.Event()
     release = asyncio.Event()
     store = FakeHistoryStore()

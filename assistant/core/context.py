@@ -1,0 +1,91 @@
+"""Text context construction and validation, without truncation or compaction."""
+
+import json
+from collections.abc import Sequence
+from dataclasses import asdict
+
+from .contracts import AgentRequest, Message, MessageRole, ToolCall
+
+
+class ContextError(ValueError):
+    """Internal context failure with a safe code and description."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+def validate_request(request: AgentRequest, max_input_chars: int) -> None:
+    """Reject malformed input before any dependency is accessed."""
+    if not isinstance(request, AgentRequest):
+        raise ValueError("request must be an AgentRequest")
+    for value in (request.task_id, request.user_id, request.conversation_id, request.text):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("request identifiers and text must be nonempty strings")
+    if len(request.text) > max_input_chars:
+        raise ValueError("request text exceeds max_input_chars")
+
+
+def validate_message(message: Message) -> None:
+    """Validate also runtime data returned by a dependency with incorrect typing."""
+    if not isinstance(message, Message) or not isinstance(message.role, MessageRole):
+        raise ValueError("invalid message role")
+    if message.content is not None and not isinstance(message.content, str):
+        raise ValueError("message content must be text")
+    if not isinstance(message.tool_calls, tuple):
+        raise ValueError("tool_calls must be a tuple")
+    if message.tool_call_id is not None and not isinstance(message.tool_call_id, str):
+        raise ValueError("tool_call_id must be a string")
+    for call in message.tool_calls:
+        if not isinstance(call, ToolCall):
+            raise ValueError("invalid tool call")
+        if not all(isinstance(value, str) for value in (call.id, call.name, call.arguments_json)):
+            raise ValueError("tool call fields must be strings")
+        ToolCall(call.id, call.name, call.arguments_json)
+    Message(message.role, message.content, message.tool_calls, message.tool_call_id)
+
+
+def validate_history(history: Sequence[Message]) -> None:
+    """Require unique calls and exactly one ordered result per call."""
+    pending: list[str] = []
+    seen: set[str] = set()
+    try:
+        for message in history:
+            validate_message(message)
+            if message.role == MessageRole.TOOL:
+                if not pending or message.tool_call_id != pending.pop(0):
+                    raise ValueError("unmatched tool result")
+            else:
+                if pending:
+                    raise ValueError("missing tool result")
+                for call in message.tool_calls:
+                    if call.id in seen:
+                        raise ValueError("duplicate tool call ID")
+                    seen.add(call.id)
+                    pending.append(call.id)
+        if pending:
+            raise ValueError("incomplete tool calls")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ContextError(
+            "invalid_history", "History contains invalid or unpaired messages."
+        ) from exc
+
+
+def build_context(
+    instructions: str,
+    history: Sequence[Message],
+    messages: Sequence[Message],
+    max_context_chars: int,
+) -> tuple[Message, ...]:
+    """Budget the serialized message representation, not an estimated token count."""
+    context = (
+        *((Message(MessageRole.SYSTEM, instructions),) if instructions else ()),
+        *history,
+        *messages,
+    )
+    serialized = json.dumps(
+        [asdict(message) for message in context], ensure_ascii=False, separators=(",", ":")
+    )
+    if len(serialized) > max_context_chars:
+        raise ContextError("context_limit", "Context exceeds max_context_chars.")
+    return context
