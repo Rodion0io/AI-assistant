@@ -32,6 +32,8 @@ flowchart TD
 
 ## 3. Структура репозитория
 
+Ниже показана целевая структура. Сейчас существуют корневой AGENTS.md и общие документы в `docs/common/`; исходный код, спецификации компонентов, тесты и конфигурация проекта ещё не созданы.
+
 ```text
 AI-assistant/
 ├── assistant/
@@ -43,11 +45,11 @@ AI-assistant/
 │   │   ├── OVERVIEW.md
 │   │   ├── TECH_STACK.md
 │   │   ├── ARCHITECTURE.md
-│   │   └── CONTRACTS.md
-│   └── core/                # Спецификации ядра
+│   │   ├── CONTRACTS.md
+│   │   └── CONTRIBUTING.md
+│   └── core/                # Планируемые спецификации ядра
 ├── tests/                   # Планируется по мере реализации
 ├── AGENTS.md
-├── CONTRIBUTING.md
 ├── pyproject.toml           # После инициализации
 └── .env.example             # После определения конфигурации
 ```
