@@ -1,6 +1,6 @@
 # Component Contracts
 
-> Статус: контракты Core v0.1 утверждены. Будущие интерфейсы ниже не являются стабильным API и не реализованы. Реализован Native Tool Calling с последовательным исполнением инструментов; публичные контракты не изменены. Политика Draft 2020-12, локальных ссылок и format описана в спецификации Core.
+> Статус: контракты Core v0.1 утверждены. Будущие интерфейсы ниже не являются стабильным API и не реализованы. Реализован Native Tool Calling с последовательным исполнением инструментов; интерфейс чтения сохранён, добавлено согласованное расширение записи. Политика Draft 2020-12, локальных ссылок и format описана в спецификации Core.
 
 Контекст: [OVERVIEW.md](OVERVIEW.md), [TECH_STACK.md](TECH_STACK.md), [ARCHITECTURE.md](ARCHITECTURE.md). Подробная семантика v0.1: [Core Architecture](../core/ARCHITECTURE.md). Формальные объявления: [contracts.py](../../assistant/core/contracts.py); публичный импорт — `assistant.core` ([экспорты](../../assistant/core/__init__.py)).
 
@@ -44,6 +44,7 @@ Tool calls принадлежат assistant-сообщению; tool_call_id —
 | HistoryStore | async load_history(user_id, conversation_id) → Sequence[Message]; async commit_run(request, messages, result) → None | Harness |
 | Tool | definition; workspace_binding; async execute(arguments, context) → ToolResult | Core / Capabilities |
 | WorkspaceExecutor | binding; async read_file(path) → str; async list_directory(path) → Sequence[FileEntry] | Harness |
+| WritableWorkspaceExecutor | WorkspaceExecutor + read_file_snapshot, write_file, edit_file; атомарные проверки и публикация | Harness |
 | EventSink | async emit(event) → None | Harness |
 
 ### Agent и Harness worker
@@ -64,7 +65,7 @@ load_history возвращает независимую связную исто
 
 ### Tools и WorkspaceExecutor
 
-В реестр включаются только доверенные реализации; разрешённые имена задаются явным allowlist (по умолчанию пустым). До полноценной политики разрешений — только инструменты без внешних изменений. Проверка аргументов относится к диспетчеру; имена уникальны; вызовы последовательны. Схемы при регистрации и аргументы до исполнения проверяются jsonschema по Draft 2020-12; внешние ссылки запрещены, неподдерживаемые format отклоняются при регистрации. Точная политика — в [спецификации Core](../core/ARCHITECTURE.md). Локальная валидность схемы не подтверждает её совместимость с LLM-шлюзом. Результат связан с исходным tool_call_id.
+В реестр включаются только доверенные реализации; разрешённые имена задаются явным allowlist (по умолчанию пустым). По умолчанию — только инструменты без внешних изменений. Для write_file/edit_file дополнительно требуется доверенный WorkspaceWritePermission на конкретные пути текущего запуска. Проверка аргументов относится к диспетчеру; имена уникальны; вызовы последовательны. Схемы при регистрации и аргументы до исполнения проверяются jsonschema по Draft 2020-12; внешние ссылки запрещены, неподдерживаемые format отклоняются при регистрации. Точная политика — в [спецификации Core](../core/ARCHITECTURE.md). Локальная валидность схемы не подтверждает её совместимость с LLM-шлюзом. Результат связан с исходным tool_call_id.
 
 WorkspaceExecutor создаётся Harness заново для одного запуска и имеет неизменяемый WorkspaceBinding. Привязанные инструменты создаются для него, не переиспользуются между запусками и показывают ту же привязку через workspace_binding. None допускается только workspace-free инструменту. Core проверяет scope до run и диспетчеризации; инструмент — до I/O. Несовпадение user_id, conversation_id или task_id запрещает доступ с WorkspaceAccessError. Binding — проверяемая идентичность, не токен авторизации.
 
@@ -85,7 +86,7 @@ DependencyError содержит OperationError. Подклассы: LLMError, H
 | Compaction | Оценка окна, summary/checkpoint, сохранение исходной истории |
 | Долговременная память | MemoryItem, search/save_memory, векторный поиск, embeddings через шлюз |
 | Изменяющие инструменты | Политика разрешений и подтверждений, идемпотентность внешних эффектов |
-| Shell / пользовательский код | execute, ExecutionResult, write_file, оболочки, остановка процессов; только песочница |
+| Shell / пользовательский код | execute, ExecutionResult, оболочки, остановка процессов; только песочница |
 | Восстановление | Журнал операций, checkpoints, возобновление после аварии |
 | События | context.compacted после реализации compaction |
 
@@ -100,4 +101,10 @@ Harness и Capabilities уже могут использовать публич�
 
 read_file, list_directory и directory_tree реализованы через неизменённые Tool и WorkspaceExecutor. Привязка проверяется до I/O, доступ разрешается существующим allowlist. FileEntry.path интерпретируется как путь от корня workspace, FileEntry.name — имя непосредственного ребёнка каталога. Схемы, лимиты, обработка ошибок и границы безопасности описаны в [архитектуре Core](../core/ARCHITECTURE.md#12-встроенные-файловые-инструменты-чтения).
 
-Контракты записи/редактирования не утверждены. Для обсуждения подготовлено [предложение](../core/FILE_MUTATIONS_PROPOSAL.md); существующий WorkspaceExecutor не расширен.
+Согласованы и реализованы FileWriteMode(create/replace), FileSnapshot(content, revision, encoding), TextEdit(old_text, new_text), FileMutationResult(path, created, revision, bytes_written) и WorkspaceWritePermission(binding, paths). Экспорты доступны из assistant.core. WritableWorkspaceExecutor расширяет неизменённый WorkspaceExecutor; старые исполнители чтения не обязаны реализовывать новые методы.
+
+read_file_snapshot(path, *, max_bytes) возвращает связный снимок. write_file(path, content, *, mode, expected_revision=None, max_bytes) атомарно создаёт отсутствующий файл либо заменяет существующий при совпадении обязательной ревизии. edit_file(path, edit, *, expected_revision, max_bytes) атомарно проверяет ревизию и ровно одно буквальное совпадение, затем публикует замену. Обе операции возвращают FileMutationResult. max_bytes ограничивает итоговый UTF-8 размер до публикации. Никакого read-then-write CAS в Core нет.
+
+read_file с include_revision=true предоставляет снимок модели, обычное чтение остаётся совместимым. Ревизия — безопасный непрозрачный токен 1–256 символов [A-Za-z0-9_-], новое поколение при каждой публикации. Разрешение передаётся только конструктору инструмента доверенной сборкой; дополнительно сохраняется allowlist. Наличие инструмента в реестре не разрешает запись.
+
+Подробные правила ошибок, атомарности, конкурентности, неизвестного исхода при отмене и обязательства Harness изложены в [согласованной спецификации файловых изменений](../core/FILE_MUTATIONS_PROPOSAL.md). Это не реализация песочницы и не полная политика интерактивных подтверждений.

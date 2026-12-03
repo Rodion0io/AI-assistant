@@ -12,6 +12,9 @@ from .contracts import (
     EventSink,
     FileEntry,
     FileKind,
+    FileMutationResult,
+    FileSnapshot,
+    FileWriteMode,
     FinishReason,
     HistoryConflictError,
     HistoryStore,
@@ -23,6 +26,7 @@ from .contracts import (
     Message,
     MessageRole,
     OperationError,
+    TextEdit,
     TokenUsage,
     Tool,
     ToolCall,
@@ -33,6 +37,8 @@ from .contracts import (
     WorkspaceAccessError,
     WorkspaceBinding,
     WorkspaceExecutor,
+    WorkspaceWritePermission,
+    WritableWorkspaceExecutor,
 )
 
 __all__ = [
@@ -68,4 +74,10 @@ __all__ = [
     "WorkspaceAccessError",
     "WorkspaceBinding",
     "WorkspaceExecutor",
+    "FileWriteMode",
+    "FileSnapshot",
+    "TextEdit",
+    "FileMutationResult",
+    "WorkspaceWritePermission",
+    "WritableWorkspaceExecutor",
 ]

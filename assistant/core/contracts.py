@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from math import isfinite
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 
@@ -331,6 +331,72 @@ class FileEntry:
         _nonempty(name=self.name, path=self.path)
 
 
+class FileWriteMode(StrEnum):
+    CREATE = "create"
+    REPLACE = "replace"
+
+
+@dataclass(frozen=True, slots=True)
+class FileSnapshot:
+    content: str
+    revision: str
+    encoding: str = "utf-8"
+
+    def __post_init__(self) -> None:
+        _nonempty(revision=self.revision)
+        if not isinstance(self.content, str) or self.encoding != "utf-8":
+            raise ValueError("snapshot must contain UTF-8 text")
+
+
+@dataclass(frozen=True, slots=True)
+class TextEdit:
+    old_text: str
+    new_text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.old_text, str) or not self.old_text:
+            raise ValueError("old_text must be a nonempty string")
+        if not isinstance(self.new_text, str):
+            raise ValueError("new_text must be a string")
+
+
+@dataclass(frozen=True, slots=True)
+class FileMutationResult:
+    path: str
+    created: bool
+    revision: str
+    bytes_written: int
+
+    def __post_init__(self) -> None:
+        _nonempty(path=self.path, revision=self.revision)
+        if not isinstance(self.created, bool):
+            raise ValueError("created must be boolean")
+        if (
+            isinstance(self.bytes_written, bool)
+            or not isinstance(self.bytes_written, int)
+            or self.bytes_written < 0
+        ):
+            raise ValueError("bytes_written must be a nonnegative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceWritePermission:
+    """Trusted per-run grant for exact canonical relative paths, never model input.
+
+    The composition root authenticates and authorizes before constructing this
+    grant. It is not a cryptographic capability or a substitute for executor ACLs.
+    """
+
+    binding: WorkspaceBinding
+    paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, WorkspaceBinding) or not isinstance(self.paths, tuple):
+            raise ValueError("permission requires a binding and an immutable tuple of paths")
+        for path in self.paths:
+            _nonempty(path=path)
+
+
 class Agent(Protocol):
     async def run(self, request: AgentRequest) -> AgentResult:
         """Return terminal result; propagate external asyncio.CancelledError."""
@@ -398,6 +464,54 @@ class WorkspaceExecutor(Protocol):
 
     async def list_directory(self, path: str) -> Sequence[FileEntry]:
         """List inside the bound workspace; never expose host paths."""
+        ...
+
+
+@runtime_checkable
+class WritableWorkspaceExecutor(WorkspaceExecutor, Protocol):
+    """Optional additive extension; read-only implementations remain compatible.
+
+    Harness enforces workspace isolation, permissions, strict UTF-8 and limits.
+    Revisions identify coherent snapshots and change on every publication (no ABA).
+    All mutation preconditions and publication are one atomic operation. Never
+    implement edit as an unprotected read followed by a write. No automatic retry.
+    """
+
+    async def read_file_snapshot(self, path: str, *, max_bytes: int) -> FileSnapshot:
+        """Return coherent content/revision, rejecting oversized or non-UTF-8 data."""
+        ...
+
+    async def write_file(
+        self,
+        path: str,
+        content: str,
+        *,
+        mode: FileWriteMode,
+        expected_revision: str | None = None,
+        max_bytes: int,
+    ) -> FileMutationResult:
+        """CREATE requires absence and no revision; REPLACE requires existence/CAS.
+
+        Enforce max_bytes before publication; do not create parents implicitly.
+        Conflicts raise ToolExecutionError(file_conflict), leaving the file intact.
+        Cancellation after publication may leave an unknown outcome to the caller.
+        """
+        ...
+
+    async def edit_file(
+        self,
+        path: str,
+        edit: TextEdit,
+        *,
+        expected_revision: str,
+        max_bytes: int,
+    ) -> FileMutationResult:
+        """Atomically require existence/revision and exactly one literal match.
+
+        Count overlapping matches too. Reject missing/ambiguous matches, then
+        apply once, checking resulting UTF-8 bytes before a single publication.
+        Preserve newlines; never perform fuzzy matching or expose intermediate data.
+        """
         ...
 
 
