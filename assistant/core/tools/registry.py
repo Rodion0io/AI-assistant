@@ -1,15 +1,15 @@
-"""Static registry with detached definitions and an explicit flat-schema subset.
-
-This is NOT a general JSON Schema validator. Until jsonschema is approved, only
-flat objects with scalar property types, required and boolean additionalProperties
-are accepted. Unsupported keywords are rejected, never silently ignored.
-"""
+"""Static registry with offline Draft 2020-12 validation and detached definitions."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from math import isfinite
+
+# jsonschema does not ship typing metadata; keep the untyped boundary at this import.
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError  # type: ignore[import-untyped]
+from referencing import Registry
+from referencing.exceptions import CannotDetermineSpecification, Unresolvable
+from referencing.jsonschema import DRAFT202012, Schema
 
 from ..contracts import (
     AgentRequest,
@@ -21,51 +21,72 @@ from ..contracts import (
     WorkspaceBinding,
 )
 
-_SCALAR_TYPES = {"string", "integer", "number", "boolean", "null"}
-_ROOT_KEYS = {"type", "properties", "required", "additionalProperties", "description"}
+_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+# Keep support deterministic: optional packages installed elsewhere must not
+# silently turn previously unchecked formats into assertions (or vice versa).
+_FORMATS = ("date", "email", "ipv4", "ipv6", "regex", "uuid")
 
 
-def _check_flat_schema(schema: Mapping[str, JsonValue]) -> None:
-    if set(schema) - _ROOT_KEYS or schema.get("type") != "object":
-        raise ValueError("only the documented flat object schema subset is supported")
-    if "description" in schema and not isinstance(schema["description"], str):
-        raise ValueError("schema description must be a string")
-    properties = schema.get("properties", {})
-    if not isinstance(properties, dict):
-        raise ValueError("properties must be an object")
-    for name, spec in properties.items():
-        if not isinstance(name, str) or not isinstance(spec, dict):
-            raise ValueError("property schemas must be objects")
-        if set(spec) - {"type", "description"}:
-            raise ValueError("unsupported property schema keyword")
-        kind = spec.get("type")
-        if not isinstance(kind, str) or kind not in _SCALAR_TYPES:
-            raise ValueError("property type must be a supported scalar type")
-        if "description" in spec and not isinstance(spec["description"], str):
-            raise ValueError("property description must be a string")
-    required = schema.get("required", [])
-    if not isinstance(required, list) or not all(isinstance(name, str) for name in required):
-        raise ValueError("required must be an array of names")
-    if len(set(required)) != len(required):
-        raise ValueError("required names must be unique")
-    if not isinstance(schema.get("additionalProperties", True), bool):
-        raise ValueError("additionalProperties must be boolean")
+def _compile_schema(schema: Mapping[str, JsonValue]) -> Callable[[Mapping[str, JsonValue]], bool]:
+    """Use library validation; traversal only enforces dialect/ref/format policy.
 
+    Walk actual subschemas rather than arbitrary data in const/default/examples.
+    Also inspect referenced targets: a JSON pointer may turn annotation data
+    into an evaluated schema. The resource registry never retrieves documents.
+    """
+    try:
+        Draft202012Validator.check_schema(schema)
+        root = DRAFT202012.create_resource(schema)
+        # An explicit empty Registry has no retrieval callback. Unlike the
+        # jsonschema default registry, it cannot fetch missing resources.
+        offline = Registry[Schema]().with_resource(root.id() or "", root)
+        pending = [(root, offline.resolver_with_root(root))]
+        visited: set[int] = set()
+        while pending:
+            resource, resolver = pending.pop()
+            node = resource.contents
+            if isinstance(node, bool) or id(node) in visited:
+                continue
+            visited.add(id(node))
+            if "$schema" in node and node["$schema"] not in (_DIALECT, _DIALECT + "#"):
+                raise ValueError("only Draft 2020-12 is supported")
+            if "format" in node and node["format"] not in _FORMATS:
+                raise ValueError("format is not supported as an assertion")
+            for keyword in ("$ref", "$dynamicRef"):
+                if keyword not in node:
+                    continue
+                reference = node[keyword]
+                if not isinstance(reference, str) or (reference and not reference.startswith("#")):
+                    raise ValueError("only same-document references are allowed")
+                resolved = resolver.lookup(reference)
+                Draft202012Validator.check_schema(resolved.contents)
+                pending.append((DRAFT202012.create_resource(resolved.contents), resolved.resolver))
+            for child_schema in DRAFT202012.subresources_of(node):
+                child = DRAFT202012.create_resource(child_schema)
+                pending.append((child, resolver.in_subresource(child)))
+        validator = Draft202012Validator(
+            schema,
+            registry=offline,
+            format_checker=FormatChecker(formats=_FORMATS),
+        )
+    except (
+        SchemaError,
+        Unresolvable,
+        CannotDetermineSpecification,
+        ValueError,
+        TypeError,
+        RecursionError,
+    ) as exc:
+        raise ValueError("Tool schema is invalid or violates dialect/ref/format policy.") from exc
 
-def _matches_scalar(value: JsonValue, kind: JsonValue) -> bool:
-    if kind == "string":
-        return isinstance(value, str)
-    if kind == "boolean":
-        return isinstance(value, bool)
-    if kind == "null":
-        return value is None
-    if kind in ("integer", "number"):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+    def validate(arguments: Mapping[str, JsonValue]) -> bool:
+        try:
+            validator.validate(arguments)
+        except (ValidationError, Unresolvable, RecursionError):
             return False
-        if isinstance(value, int):
-            return True
-        return isfinite(value) and (kind == "number" or value.is_integer())
-    return False
+        return True
+
+    return validate
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +94,7 @@ class _Entry:
     tool: Tool
     definition: ToolDefinition
     binding: WorkspaceBinding | None
+    validate: Callable[[Mapping[str, JsonValue]], bool]
 
 
 class ToolRegistry:
@@ -106,11 +128,11 @@ class ToolRegistry:
             json.dumps(snapshot.input_schema, allow_nan=False)
         except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError("tool schema must be finite JSON data") from exc
-        _check_flat_schema(snapshot.input_schema)
+        validate = _compile_schema(snapshot.input_schema)
         binding = tool.workspace_binding
         if binding is not None and not isinstance(binding, WorkspaceBinding):
             raise ValueError("workspace binding must be a WorkspaceBinding or None")
-        self._entries[snapshot.name] = _Entry(tool, snapshot, binding)
+        self._entries[snapshot.name] = _Entry(tool, snapshot, binding, validate)
 
     def freeze(self) -> None:
         self._frozen = True
@@ -140,19 +162,5 @@ class ToolRegistry:
                 entry.binding.require_match(request)
 
     def validate_arguments(self, name: str, arguments: Mapping[str, JsonValue]) -> bool:
-        """Validate exactly the flat schema subset checked at registration."""
-        schema = self._entries[name].definition.input_schema
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
-        assert isinstance(properties, dict) and isinstance(required, list)
-        if any(name not in arguments for name in required if isinstance(name, str)):
-            return False
-        if schema.get("additionalProperties", True) is False and set(arguments) - set(properties):
-            return False
-        for name, value in arguments.items():
-            if name in properties:
-                spec = properties[name]
-                assert isinstance(spec, dict)
-                if not _matches_scalar(value, spec["type"]):
-                    return False
-        return True
+        """Validate against the registered, detached Draft 2020-12 schema."""
+        return self._entries[name].validate(arguments)

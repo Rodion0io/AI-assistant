@@ -1,4 +1,4 @@
-"""Registry and dispatcher tests for the documented flat-schema subset."""
+"""Registry and dispatcher regression tests for schema validation and execution."""
 
 import asyncio
 from collections.abc import Mapping
@@ -77,34 +77,14 @@ def test_schemas_are_detached_from_tool_and_every_returned_definition() -> None:
     [
         ("$ref", "https://example.invalid/schema"),
         ("anyOf", []),
-        ("enum", []),
-        ("$schema", "https://json-schema.org/draft/2020-12/schema"),
-        ("additionalProperties", {}),
+        ("enum", 123),
+        ("additionalProperties", 123),
         ("required", [1]),
     ],
 )
-def test_unsupported_or_malformed_root_schemas_fail_closed(keyword: str, value: JsonValue) -> None:
+def test_forbidden_or_malformed_root_schemas_fail_closed(keyword: str, value: JsonValue) -> None:
     tool = FakeTool()
     tool.schema[keyword] = value
-    with pytest.raises(ValueError):
-        ToolRegistry().register(tool)
-
-
-@pytest.mark.parametrize(
-    "schema",
-    [
-        {"type": "array"},
-        {"type": "object"},
-        {"type": ["string", "null"]},
-        {"type": "string", "pattern": "abc"},
-        {"type": "integer", "minimum": 0},
-    ],
-)
-def test_nested_union_and_constraint_schemas_are_not_silently_accepted(
-    schema: dict[str, JsonValue],
-) -> None:
-    tool = FakeTool()
-    tool.schema["properties"] = {"text": schema}
     with pytest.raises(ValueError):
         ToolRegistry().register(tool)
 
@@ -175,7 +155,7 @@ async def test_unknown_and_forbidden_tools(name: str, allowed: tuple[str, ...], 
         ("null", "null", False),
     ],
 )
-def test_scalar_subset_has_explicit_json_types(kind: str, value: JsonValue, valid: bool) -> None:
+def test_scalar_schemas_have_explicit_json_types(kind: str, value: JsonValue, valid: bool) -> None:
     tool = FakeTool()
     tool.schema["properties"] = {"text": {"type": kind}}
     registry = ToolRegistry()

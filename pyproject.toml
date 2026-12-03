@@ -3,7 +3,10 @@ name = "ai-assistant"
 version = "0.1.0"
 description = "Personal assistant: public Core contracts"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "httpx==0.29.0",
+    "jsonschema==4.26.0",
+]
 
 [dependency-groups]
 dev = [
