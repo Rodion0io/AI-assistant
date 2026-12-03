@@ -1,0 +1,407 @@
+"""Approved Core v0.1 contracts; no infrastructure or agent-loop implementation.
+
+Frozen dataclasses protect attributes, not nested JSON containers. Producers and
+consumers copy JSON at boundaries. Protocols are structural typing contracts;
+they do not enforce sandbox isolation, allowlists or persistence at runtime.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from math import isfinite
+from typing import Protocol
+
+type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
+
+
+class MessageRole(StrEnum):
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL = "tool"
+
+
+class AgentStatus(StrEnum):
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class FinishReason(StrEnum):
+    STOP = "stop"
+    TOOL_CALLS = "tool_calls"
+    LENGTH = "length"
+    BLOCKED = "blocked"
+    UNKNOWN = "unknown"
+
+
+class FileKind(StrEnum):
+    FILE = "file"
+    DIRECTORY = "directory"
+    SYMLINK = "symlink"
+
+
+class EventKind(StrEnum):
+    AGENT_STARTED = "agent.started"
+    LLM_REQUESTED = "llm.requested"
+    LLM_COMPLETED = "llm.completed"
+    TOOL_STARTED = "tool.started"
+    TOOL_COMPLETED = "tool.completed"
+    AGENT_COMPLETED = "agent.completed"
+    AGENT_FAILED = "agent.failed"
+    AGENT_CANCELLED = "agent.cancelled"
+
+
+def _nonempty(**values: str) -> None:
+    for name, value in values.items():
+        if not value.strip():
+            raise ValueError(f"{name} must not be blank")
+
+
+@dataclass(frozen=True, slots=True)
+class OperationError:
+    """Safe public error; retryable is advisory, never an instruction to retry."""
+
+    code: str
+    message: str
+    retryable: bool = False
+
+    def __post_init__(self) -> None:
+        _nonempty(code=self.code, message=self.message)
+
+
+class DependencyError(Exception):
+    """Dependency failure carrying a sanitized description, never raw credentials."""
+
+    def __init__(self, error: OperationError) -> None:
+        self.error = error
+        super().__init__(f"{error.code}: {error.message}")
+
+
+class LLMError(DependencyError):
+    """Normalized gateway failure, including operation timeout or protocol error."""
+
+
+class HistoryStoreError(DependencyError):
+    """History load/commit failure; successful persistence cannot be assumed."""
+
+
+class HistoryConflictError(HistoryStoreError):
+    """A task was already committed with different input, messages or result."""
+
+
+class ToolExecutionError(DependencyError):
+    """Expected tool or executor failure; may become an error tool result."""
+
+
+class WorkspaceAccessError(ToolExecutionError):
+    """Caller identity does not match the executor/tool binding, or path is denied."""
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRequest:
+    task_id: str
+    user_id: str
+    conversation_id: str
+    text: str
+
+    def __post_init__(self) -> None:
+        _nonempty(task_id=self.task_id, user_id=self.user_id, conversation_id=self.conversation_id)
+        _nonempty(text=self.text)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentResult:
+    task_id: str
+    status: AgentStatus
+    text: str | None = None
+    error: OperationError | None = None
+
+    def __post_init__(self) -> None:
+        _nonempty(task_id=self.task_id)
+        if self.status == AgentStatus.COMPLETED:
+            if self.error is not None or self.text is None:
+                raise ValueError("completed result requires text and no error")
+        elif self.error is None:
+            raise ValueError("failed/cancelled result requires an error")
+
+
+@dataclass(frozen=True, slots=True)
+class AgentConfig:
+    model: str
+    instructions: str = ""
+    max_iterations: int = 20
+    run_timeout_s: float = 120.0
+    llm_timeout_s: float = 30.0
+    tool_timeout_s: float = 30.0
+    history_timeout_s: float = 10.0
+    final_save_timeout_s: float = 5.0
+    event_timeout_s: float = 1.0
+    max_input_chars: int = 100_000
+    max_context_chars: int = 1_000_000
+    max_tool_output_chars: int = 100_000
+    max_tool_calls_per_response: int = 16
+    allowed_tool_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _nonempty(model=self.model)
+        for name in (
+            "max_iterations",
+            "max_input_chars",
+            "max_context_chars",
+            "max_tool_output_chars",
+            "max_tool_calls_per_response",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in (
+            "run_timeout_s",
+            "llm_timeout_s",
+            "tool_timeout_s",
+            "history_timeout_s",
+            "final_save_timeout_s",
+            "event_timeout_s",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a finite positive timeout")
+            if not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite positive timeout")
+        if not isinstance(self.allowed_tool_names, tuple):
+            raise ValueError("allowed_tool_names must be a tuple")
+        for name in self.allowed_tool_names:
+            _nonempty(tool_name=name)
+        if len(set(self.allowed_tool_names)) != len(self.allowed_tool_names):
+            raise ValueError("allowed_tool_names must be unique")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments_json: str
+
+    def __post_init__(self) -> None:
+        _nonempty(id=self.id, name=self.name)
+        # Invalid JSON is preserved for the dispatcher to report to the model.
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    role: MessageRole
+    content: str | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool_calls, tuple):
+            raise ValueError("tool_calls must be a tuple")
+        if self.tool_calls and self.role != MessageRole.ASSISTANT:
+            raise ValueError("only assistant messages may contain tool calls")
+        if self.role == MessageRole.TOOL:
+            if self.tool_call_id is None or not self.tool_call_id.strip():
+                raise ValueError("tool message requires tool_call_id")
+        elif self.tool_call_id is not None:
+            raise ValueError("only tool messages may contain tool_call_id")
+        if self.content is None and not self.tool_calls:
+            raise ValueError("message requires content or tool calls")
+        if len({call.id for call in self.tool_calls}) != len(self.tool_calls):
+            raise ValueError("tool call IDs must be unique within a message")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    name: str
+    description: str
+    input_schema: Mapping[str, JsonValue]
+
+    def __post_init__(self) -> None:
+        _nonempty(name=self.name, description=self.description)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    task_id: str
+    user_id: str
+    conversation_id: str
+    tool_call_id: str
+
+    def __post_init__(self) -> None:
+        _nonempty(
+            task_id=self.task_id,
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
+            tool_call_id=self.tool_call_id,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceBinding:
+    """Immutable per-run binding assigned by Harness, never by model arguments."""
+
+    task_id: str
+    user_id: str
+    conversation_id: str
+
+    def __post_init__(self) -> None:
+        _nonempty(task_id=self.task_id, user_id=self.user_id, conversation_id=self.conversation_id)
+
+    def require_match(self, scope: AgentRequest | ToolContext) -> None:
+        if (self.task_id, self.user_id, self.conversation_id) != (
+            scope.task_id,
+            scope.user_id,
+            scope.conversation_id,
+        ):
+            raise WorkspaceAccessError(
+                OperationError(
+                    "workspace_scope_mismatch", "Workspace is not available in this run."
+                )
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    tool_call_id: str
+    ok: bool
+    content: str | None = None
+    error: OperationError | None = None
+
+    def __post_init__(self) -> None:
+        _nonempty(tool_call_id=self.tool_call_id)
+        if self.ok:
+            if self.error is not None or self.content is None:
+                raise ValueError("successful tool result requires content and no error")
+        elif self.error is None:
+            raise ValueError("failed tool result requires an error")
+
+
+@dataclass(frozen=True, slots=True)
+class TokenUsage:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("input_tokens", "output_tokens", "total_tokens"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise ValueError(f"{name} must be a nonnegative integer or None")
+
+
+@dataclass(frozen=True, slots=True)
+class LLMResponse:
+    message: Message
+    finish_reason: FinishReason
+    usage: TokenUsage | None = None
+    request_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.message.role != MessageRole.ASSISTANT:
+            raise ValueError("LLM response requires an assistant message")
+        # finish_reason/message consistency is checked by the future Agent Loop.
+
+
+@dataclass(frozen=True, slots=True)
+class AgentEvent:
+    task_id: str
+    kind: EventKind
+    timestamp: datetime
+    payload: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _nonempty(task_id=self.task_id)
+        offset = self.timestamp.utcoffset()
+        if offset is None or offset.total_seconds() != 0:
+            raise ValueError("event timestamp must have an explicit UTC timezone")
+
+
+@dataclass(frozen=True, slots=True)
+class FileEntry:
+    name: str
+    path: str
+    kind: FileKind
+
+    def __post_init__(self) -> None:
+        _nonempty(name=self.name, path=self.path)
+
+
+class Agent(Protocol):
+    async def run(self, request: AgentRequest) -> AgentResult:
+        """Return terminal result; propagate external asyncio.CancelledError."""
+        ...
+
+
+class LLMClient(Protocol):
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str,
+    ) -> LLMResponse:
+        """One non-streaming gateway request, no tools executed and no retries."""
+        ...
+
+
+class HistoryStore(Protocol):
+    async def load_history(self, user_id: str, conversation_id: str) -> Sequence[Message]:
+        """Return a detached, coherent history, scoped to both identifiers."""
+        ...
+
+    async def commit_run(
+        self,
+        request: AgentRequest,
+        messages: Sequence[Message],
+        result: AgentResult,
+    ) -> None:
+        """Atomically append new messages and terminal result, keyed by task_id.
+
+        Identical retries are no-ops; different content raises HistoryConflictError.
+        A failure must not partially append messages. Does not authorize agent replay.
+        """
+        ...
+
+
+class Tool(Protocol):
+    @property
+    def definition(self) -> ToolDefinition: ...
+
+    @property
+    def workspace_binding(self) -> WorkspaceBinding | None:
+        """Per-run binding for workspace tools; None only for workspace-free tools."""
+        ...
+
+    async def execute(
+        self,
+        arguments: Mapping[str, JsonValue],
+        context: ToolContext,
+    ) -> ToolResult:
+        """Use validated arguments; bound tools check identity before workspace I/O."""
+        ...
+
+
+class WorkspaceExecutor(Protocol):
+    @property
+    def binding(self) -> WorkspaceBinding:
+        """Immutable binding; executor and its tools live for exactly one run."""
+        ...
+
+    async def read_file(self, path: str) -> str:
+        """Read inside the bound workspace; enforce paths, symlinks and size limits."""
+        ...
+
+    async def list_directory(self, path: str) -> Sequence[FileEntry]:
+        """List inside the bound workspace; never expose host paths."""
+        ...
+
+
+class EventSink(Protocol):
+    async def emit(self, event: AgentEvent) -> None:
+        """Export safe metadata; caller bounds waiting and isolates exporter failures."""
+        ...
