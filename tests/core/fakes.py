@@ -11,8 +11,10 @@ from assistant.core import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    ContextSummary,
     FileEntry,
     HistoryConflictError,
+    HistorySnapshot,
     HistoryStoreError,
     JsonValue,
     LLMResponse,
@@ -235,3 +237,80 @@ class ScriptedLLMClient(FakeLLMClient):
             raise AssertionError("LLM test script exhausted")
         self.response = self.responses[index]
         return await super().complete(messages, tools, model=model)
+
+
+class FakeCompactingHistoryStore(FakeHistoryStore):
+    """Test-only atomic CAS store. Mutations below contain no await points."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.revisions: dict[tuple[str, str], int] = {}
+        self.summaries: dict[tuple[str, str], ContextSummary] = {}
+        self.compacted_commits: dict[
+            str, tuple[AgentRequest, tuple[Message, ...], AgentResult, str, ContextSummary | None]
+        ] = {}
+
+    async def commit_run(
+        self,
+        request: AgentRequest,
+        messages: Sequence[Message],
+        result: AgentResult,
+    ) -> None:
+        if request.task_id in self.compacted_commits:
+            raise HistoryConflictError(
+                OperationError("history_conflict", "Task already committed.")
+            )
+        exists = request.task_id in self.commits
+        await super().commit_run(request, messages, result)
+        if not exists:
+            key = (request.user_id, request.conversation_id)
+            self.revisions[key] = self.revisions.get(key, 0) + 1
+
+    async def load_context_snapshot(self, user_id: str, conversation_id: str) -> HistorySnapshot:
+        key = (user_id, conversation_id)
+        return deepcopy(
+            HistorySnapshot(
+                self.histories.get(key, ()),
+                str(self.revisions.get(key, 0)),
+                self.summaries.get(key),
+            )
+        )
+
+    async def commit_compacted_run(
+        self,
+        request: AgentRequest,
+        messages: Sequence[Message],
+        result: AgentResult,
+        *,
+        expected_revision: str,
+        summary_update: ContextSummary | None,
+    ) -> None:
+        from assistant.core.context_management import validate_summary
+
+        commit = deepcopy((request, tuple(messages), result, expected_revision, summary_update))
+        if request.task_id in self.compacted_commits:
+            if self.compacted_commits[request.task_id] != commit:
+                raise HistoryConflictError(
+                    OperationError("history_conflict", "Task already committed.")
+                )
+            return
+        # Task IDs are global; a legacy write must not be overwritten via the new API.
+        if request.task_id in self.commits:
+            raise HistoryConflictError(
+                OperationError("history_conflict", "Task already committed.")
+            )
+        key = (request.user_id, request.conversation_id)
+        if expected_revision != str(self.revisions.get(key, 0)):
+            raise HistoryConflictError(
+                OperationError("revision_conflict", "History revision changed.")
+            )
+        combined = self.histories.get(key, ()) + tuple(messages)
+        require_coherent(combined)
+        if summary_update is not None:
+            validate_summary(summary_update, request, combined)
+        # Base double validates everything before atomically publishing originals/result.
+        await super().commit_run(request, messages, result)
+        if summary_update is not None:
+            self.summaries[key] = deepcopy(summary_update)
+        self.revisions[key] = self.revisions.get(key, 0) + 1
+        self.compacted_commits[request.task_id] = commit

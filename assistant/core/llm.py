@@ -86,8 +86,11 @@ class ChatCompletionsClient:
         timeout_s: float = 30.0,
         max_response_bytes: int = 4 * 1024 * 1024,
         transport: httpx.AsyncBaseTransport | None = None,
+        output_limit_field: str = "max_completion_tokens",
     ) -> None:
         try:
+            if output_limit_field not in ("max_completion_tokens", "max_tokens"):
+                raise ValueError
             url = httpx.URL(endpoint)
             if (
                 url.scheme not in ("http", "https")
@@ -115,6 +118,7 @@ class ChatCompletionsClient:
         except (ValueError, TypeError, httpx.InvalidURL):
             pass
         else:
+            self._output_limit_field = output_limit_field
             self._endpoint = url
             self._model = model
             self._api_key = api_key
@@ -166,10 +170,42 @@ class ChatCompletionsClient:
         *,
         model: str | None = None,
     ) -> LLMResponse:
+        return await self._complete(messages, tools, model=model, max_output_tokens=None)
+
+    async def complete_with_budget(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str,
+        max_output_tokens: int,
+    ) -> LLMResponse:
+        if (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens <= 0
+        ):
+            raise ValueError("max_output_tokens must be a positive integer")
+        return await self._complete(
+            messages, tools, model=model, max_output_tokens=max_output_tokens
+        )
+
+    async def _complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str | None,
+        max_output_tokens: int | None,
+    ) -> LLMResponse:
         _cancel_checkpoint()
         if self.is_closed:
             raise _error("llm_unavailable", "LLM client is closed.")
         payload = self._serialize(messages, tools, model if model is not None else self._model)
+        if max_output_tokens is not None:
+            data = json.loads(payload)
+            data[self._output_limit_field] = max_output_tokens
+            payload = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         problem: LLMError | None = None
         try:
             async with asyncio.timeout(self._timeout_s) as limit:

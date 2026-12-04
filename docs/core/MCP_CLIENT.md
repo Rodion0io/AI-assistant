@@ -23,11 +23,17 @@
 
 ```python
 from assistant.core.mcp import (
-    MCPClient, MCPServerConfig, MCPToolPolicy, MCPToolEffect, tool_name,
+    MCPClient,
+    MCPServerConfig,
+    MCPToolPolicy,
+    MCPToolEffect,
+    tool_name,
 )
 
 config = MCPServerConfig(
-    server_id="catalog", binding=binding, endpoint=trusted_endpoint,
+    server_id="catalog",
+    binding=binding,
+    endpoint=trusted_endpoint,
     bearer_token=secret_from_harness,
     policies=(MCPToolPolicy("search", MCPToolEffect.READ_ONLY),),
 )
@@ -109,3 +115,8 @@ MCPServerConfig по умолчанию: connect_timeout_s=10, discovery_timeout
 [Тесты MCP](../../tests/core/test_mcp.py) используют настоящий SDK с контролируемым peer в памяти и httpx2.MockTransport для JSON/SSE. Реальные внешние сервисы и host subprocess запрещены фикстурой. Проверены инициализация, capabilities, пагинация, несколько серверов, схемы/конфликты, текст/structuredContent/isError, права, таймауты/отмена, закрытие, защита секретов, отсутствие повторов и интеграция Agent Loop.
 
 Не реализованы production-серверы/stdio-Harness, MCP Resources, Prompts, Sampling, Elicitation, Roots, Tasks/MRT, OAuth discovery/refresh, auto-reconnect с повтором действий, live-перерегистрация, редакция 2026-07-28, мультимодальные результаты и локальные файловые/shell-MCP вызовы. Compaction и прикладные интеграции остаются отдельными этапами.
+
+
+## Взаимодействие с Context Management
+
+Определения MCP-инструментов и результаты учитываются в общем [токенном бюджете](CONTEXT_MANAGEMENT.md). Суммаризация не получает tools и не вызывает MCP; при сжатии старых завершённых фрагментов сохраняется целостность call/result, исходная история не удаляется. Уже выполненные MCP-действия не повторяются вследствие compaction.

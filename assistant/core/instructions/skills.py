@@ -337,6 +337,10 @@ class SkillsCatalog:
         entry = self._entries.get(name) if isinstance(name, str) else None
         return entry.directory if entry is not None else "."
 
+    def active_instructions(self) -> tuple[str, ...]:
+        """Detached immutable activation payloads; invalidation clears this snapshot."""
+        return tuple(self._activated[name] for name in sorted(self._activated))
+
     async def activate(self, name: str, context: ToolContext) -> str:
         await self.discover(context)
         entry = self._entries.get(name)

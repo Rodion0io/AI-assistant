@@ -2,7 +2,15 @@
 
 from dataclasses import dataclass, field
 
-from .contracts import AgentEvent, AgentRequest, AgentResult, Message, TokenUsage, ToolCall
+from .contracts import (
+    AgentEvent,
+    AgentRequest,
+    AgentResult,
+    ContextSummary,
+    Message,
+    TokenUsage,
+    ToolCall,
+)
 from .instructions.agents import AgentsSession, WorkspaceInstruction
 
 
@@ -18,6 +26,12 @@ class RunState:
     skill_mutation_path: str | None = None
     shell_attempted: bool = False
     history: tuple[Message, ...] = ()
+    history_revision: str | None = None
+    summary: ContextSummary | None = None
+    summary_update: ContextSummary | None = None
+    compaction_attempts: int = 0
+    forced_compaction: bool = False
+    commit_summary: ContextSummary | None = None
     messages: list[Message] = field(default_factory=list)
     pending_calls: list[ToolCall] = field(default_factory=list)
     active_tool_call_id: str | None = None

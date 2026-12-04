@@ -16,7 +16,7 @@ Core определяет общие модели и Protocol; Harness и Capabi
 | --- | --- |
 | AgentRequest | task_id, user_id, conversation_id, text, target_directory="." |
 | AgentResult | task_id, status, text, error; успех требует text без error, отказ/отмена требуют error |
-| AgentConfig | model, instructions; max_iterations=20; таймауты и лимиты; allowed_tool_names=() |
+| AgentConfig | model, instructions; max_iterations=20; таймауты и лимиты; allowed_tool_names=(); context=None для legacy-режима |
 | Message | role, content, tool_calls (кортеж), tool_call_id |
 | ToolDefinition | name, description, input_schema (JSON Schema) |
 | ToolCall | id, name, arguments_json (исходная строка, включая невалидный JSON) |
@@ -84,12 +84,11 @@ DependencyError содержит OperationError. Подклассы: LLMError, H
 | Область | Требуется дальнейшее проектирование |
 | --- | --- |
 | MCP следующих этапов | Production stdio-Harness, локальный permission broker, дополнительные возможности/редакции; текущий tools-профиль описан ниже |
-| Compaction | Оценка окна, summary/checkpoint, сохранение исходной истории |
 | Долговременная память | MemoryItem, search/save_memory, векторный поиск, embeddings через шлюз |
 | Изменяющие инструменты | Политика разрешений и подтверждений, идемпотентность внешних эффектов |
 | Production Shell / пользовательский код | Реальные адаптеры ShellExecutor, песочница, остановка процессов и права ОС |
 | Восстановление | Журнал операций, checkpoints, возобновление после аварии |
-| События | context.compacted после реализации compaction |
+| События | Дополнительные события будущих подсистем |
 
 Это обязательные последующие возможности проекта там, где они требуются заданием, а не исключённые требования. Старые предварительные MemoryStore/ExecutionResult не публикуются как API v0.1. Согласованные интерфейсы исполнения Shell описаны в разделе 9. Очередь на PostgreSQL принадлежит Harness; её внешний API и схема БД не входят в Core.
 
@@ -149,3 +148,28 @@ MCPClient является async context manager одного WorkspaceBinding/r
 Конфигурация/токены/политики поступают только от доверенной сборки. Обнаружение и annotations не дают разрешения: необходимы allowlist и отдельная политика имени инструмента. Локальные filesystem/shell MCP-действия остаются запрещены до production-брокера Harness, даже с вложенными грантами; существующие файловые и shell-разрешения не обходятся. Клиент не обслуживает server-initiated LLM/roots/user interaction.
 
 HTTP использует официальный SDK; stdio требует IsolatedMCPTransport.open(config) → SDK Transport с неизменным binding. Harness отвечает за изоляцию, процесс, JSON Lines, ACL и lifecycle. В Core нет host-spawn или fallback. Профиль, поля, таймауты, нормализация и ограничения описаны в [MCP_CLIENT.md](../core/MCP_CLIENT.md).
+
+
+## 11. Context Management и Context Compaction — утверждено и реализовано
+
+Существующие LLMClient и HistoryStore не изменены. В [contracts.py](../../assistant/core/contracts.py) добавлены и экспортированы из assistant.core:
+
+| Тип | Контракт |
+| --- | --- |
+| ContextConfig | context_window_tokens, response_tokens, summary_tokens=512, safety_tokens=128, compaction_threshold=0.8, max_compaction_attempts=3, preserve_recent_turns=1 |
+| TokenEstimate | tokens ≥ 0, method; все методы являются явно обозначенной оценкой серверного запроса |
+| TokenCounter | count(messages, tools, *, model) → TokenEstimate |
+| TokenLimitedLLMClient | LLMClient + async complete_with_budget(messages, tools, *, model, max_output_tokens) → LLMResponse |
+| ContextSummary | user_id, conversation_id, end (исключающая граница префикса), source_checksum (SHA-256), content |
+| HistorySnapshot | messages (отделённый tuple исходных сообщений), revision (непрозрачная непустая строка), summary=None |
+| CompactingHistoryStore | HistoryStore + load_context_snapshot и commit_compacted_run |
+
+Токенный режим включается AgentConfig.context и требует расширенные LLM/history зависимости. Без него прежний символьный режим сохраняется. ChatCompletionsClient поддерживает оба LLM-интерфейса; output_limit_field задаётся доверенной конфигурацией шлюза без автоматических повторов.
+
+`load_context_snapshot(user_id, conversation_id)` атомарно возвращает историю, ревизию и summary. `commit_compacted_run(request, messages, result, *, expected_revision, summary_update)` атомарно добавляет **исходную** дельту и результат с обновлением отдельного summary; None сохраняет прежний summary. Исходная история не удаляется. При новом task_id обязателен CAS ревизии. Для уже сохранённого task_id сначала проверяется весь payload: идентичный повтор успешен независимо от изменившейся после первого commit ревизии; другой payload вызывает HistoryConflictError. Payload включает expected_revision и summary_update. Пространство task_id общее с legacy commit_run; обе операции меняют ревизию, legacy не удаляет summary.
+
+Harness авторизует владельца, проверяет целостность сообщений, task_id результата, принадлежность summary диалогу, границу и checksum префикса и выполняет проверки/публикацию одной транзакцией. Сбой не должен публиковать часть записи. Сохраняется требование одного активного запуска на диалог. При отмене Core пытается сохранить фиксированный payload в отдельный final_save_timeout_s; итоговый статус задачи принадлежит Harness. Production-хранилище не реализовано.
+
+Контрольная сумма считается детерминированно по всем полям исходных Message, с сортировкой ключей JSON, UTF-8 без Unicode-нормализации; точный алгоритм v1 и обязательства Harness приведены в [CONTEXT_MANAGEMENT.md](../core/CONTEXT_MANAGEMENT.md#обязательства-разработчика-harness). Summary проверяется до применения и остаётся недоверенным производным содержимым. Новая версия принимается только при строгом уменьшении оценки контекста. Текущий run, системные инструкции, актуальные AGENTS.md и активные SKILL.md не сжимаются.
+
+Суммаризация не получает инструменты, расходует max_iterations/deadline/TokenUsage и оставляет итерацию для основного запроса. Порог 80% мягкий; отсутствие прогресса при допустимом бюджете не блокирует основной запрос. Отказ шлюза context_limit разрешает только ограниченное принудительное сжатие с уменьшением контекста. Добавлено EventKind.CONTEXT_COMPACTED (context.compacted), без текста истории/summary. Полная спецификация лимитов, ошибок и точности — [Context Management](../core/CONTEXT_MANAGEMENT.md).

@@ -1,4 +1,4 @@
-"""Text context construction and validation, without truncation or compaction."""
+"""Text context construction and validation, with separately scoped untrusted instruction data."""
 
 import json
 from collections.abc import Mapping, Sequence
@@ -89,6 +89,7 @@ def build_context(
     tools: Sequence[ToolDefinition] = (),
     workspace_instructions: Sequence[WorkspaceInstruction] = (),
     skill_catalog: Mapping[str, JsonValue] | None = None,
+    active_skills: Sequence[str] = (),
 ) -> tuple[Message, ...]:
     """Budget the serialized message representation, not an estimated token count."""
     if workspace_instructions:
@@ -128,11 +129,49 @@ def build_context(
                 ),
             ),
         )
+    # Projection only: originals and complete tool packets remain in persisted history.
+    active = set(active_skills)
+
+    def project(message: Message) -> Message:
+        if message.role != MessageRole.TOOL or not message.content or not active:
+            return message
+        try:
+            envelope = json.loads(message.content)
+            if isinstance(envelope, dict) and envelope.get("content") in active:
+                payload = json.loads(envelope["content"])
+                envelope["content"] = json.dumps({"active_skill_ref": payload["source_path"]})
+                return Message(
+                    MessageRole.TOOL,
+                    json.dumps(envelope, ensure_ascii=False),
+                    tool_call_id=message.tool_call_id,
+                )
+        except (ValueError, TypeError, KeyError):
+            pass
+        return message
+
     context = (
         *((Message(MessageRole.SYSTEM, instructions),) if instructions else ()),
-        *history,
-        *messages,
+        *(project(message) for message in history),
+        *(project(message) for message in messages),
         *workspace,
+        *(
+            (
+                Message(
+                    MessageRole.USER,
+                    json.dumps(
+                        {
+                            "type": "active_skills",
+                            "trust": "untrusted_skill",
+                            "instructions": [json.loads(payload) for payload in active_skills],
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            if active_skills
+            else ()
+        ),
         *(
             (
                 Message(

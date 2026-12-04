@@ -45,6 +45,7 @@ class FileKind(StrEnum):
 
 
 class EventKind(StrEnum):
+    CONTEXT_COMPACTED = "context.compacted"
     AGENT_STARTED = "agent.started"
     LLM_REQUESTED = "llm.requested"
     LLM_COMPLETED = "llm.completed"
@@ -131,6 +132,63 @@ class AgentResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextConfig:
+    """Trusted model budget; no model limits are inferred from model identifiers."""
+
+    context_window_tokens: int
+    response_tokens: int
+    summary_tokens: int = 512
+    safety_tokens: int = 128
+    compaction_threshold: float = 0.8
+    max_compaction_attempts: int = 3
+    preserve_recent_turns: int = 1
+
+    def __post_init__(self) -> None:
+        for name in (
+            "context_window_tokens",
+            "response_tokens",
+            "summary_tokens",
+            "max_compaction_attempts",
+            "preserve_recent_turns",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if (
+            isinstance(self.safety_tokens, bool)
+            or not isinstance(self.safety_tokens, int)
+            or self.safety_tokens < 0
+        ):
+            raise ValueError("safety_tokens must be a nonnegative integer")
+        if (
+            isinstance(self.compaction_threshold, bool)
+            or not isinstance(self.compaction_threshold, (int, float))
+            or not 0 < self.compaction_threshold <= 1
+        ):
+            raise ValueError("compaction_threshold must be in (0, 1]")
+        if (
+            self.context_window_tokens
+            <= max(self.response_tokens, self.summary_tokens) + self.safety_tokens
+        ):
+            raise ValueError("output reserves leave no input budget")
+
+    @property
+    def input_budget(self) -> int:
+        return self.context_window_tokens - self.response_tokens - self.safety_tokens
+
+
+@dataclass(frozen=True, slots=True)
+class TokenEstimate:
+    tokens: int
+    method: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.tokens, bool) or not isinstance(self.tokens, int) or self.tokens < 0:
+            raise ValueError("tokens must be a nonnegative integer")
+        _nonempty(method=self.method)
+
+
+@dataclass(frozen=True, slots=True)
 class AgentConfig:
     model: str
     instructions: str = ""
@@ -146,9 +204,12 @@ class AgentConfig:
     max_tool_output_chars: int = 100_000
     max_tool_calls_per_response: int = 16
     allowed_tool_names: tuple[str, ...] = ()
+    context: ContextConfig | None = None
 
     def __post_init__(self) -> None:
         _nonempty(model=self.model)
+        if self.context is not None and not isinstance(self.context, ContextConfig):
+            raise ValueError("context must be ContextConfig or None")
         for name in (
             "max_iterations",
             "max_input_chars",
@@ -544,6 +605,81 @@ class HistoryStore(Protocol):
 
         Identical retries are no-ops; different content raises HistoryConflictError.
         A failure must not partially append messages. Does not authorize agent replay.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ContextSummary:
+    user_id: str
+    conversation_id: str
+    end: int
+    source_checksum: str
+    content: str
+
+    def __post_init__(self) -> None:
+        _nonempty(user_id=self.user_id, conversation_id=self.conversation_id, content=self.content)
+        if isinstance(self.end, bool) or not isinstance(self.end, int) or self.end <= 0:
+            raise ValueError("summary end must be a positive exclusive index")
+        if len(self.source_checksum) != 64 or any(
+            c not in "0123456789abcdef" for c in self.source_checksum
+        ):
+            raise ValueError("source_checksum must be lowercase SHA-256")
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySnapshot:
+    messages: tuple[Message, ...]
+    revision: str
+    summary: ContextSummary | None = None
+
+    def __post_init__(self) -> None:
+        _nonempty(revision=self.revision)
+        if not isinstance(self.messages, tuple):
+            raise ValueError("snapshot messages must be a detached tuple")
+
+
+class TokenCounter(Protocol):
+    def count(
+        self, messages: Sequence[Message], tools: Sequence[ToolDefinition], *, model: str
+    ) -> TokenEstimate: ...
+
+
+@runtime_checkable
+class TokenLimitedLLMClient(LLMClient, Protocol):
+    async def complete_with_budget(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str,
+        max_output_tokens: int,
+    ) -> LLMResponse:
+        """One gateway call with a mandatory output cap; no retries."""
+        ...
+
+
+@runtime_checkable
+class CompactingHistoryStore(HistoryStore, Protocol):
+    async def load_context_snapshot(self, user_id: str, conversation_id: str) -> HistorySnapshot:
+        """Atomically read original history, opaque revision and separate summary."""
+        ...
+
+    async def commit_compacted_run(
+        self,
+        request: AgentRequest,
+        messages: Sequence[Message],
+        result: AgentResult,
+        *,
+        expected_revision: str,
+        summary_update: ContextSummary | None,
+    ) -> None:
+        """Atomic append/result/summary CAS. None preserves the previous summary.
+
+        Check an existing task_id's full payload BEFORE the revision: identical
+        successful retries succeed, different payloads conflict, regardless of CAS.
+        New tasks require matching revision. Failure publishes nothing. Original
+        messages are never replaced. Authorize owner and verify summary prefix.
         """
         ...
 

@@ -9,11 +9,19 @@ WorkspaceExecutor не изменён. WritableWorkspaceExecutor расширя�
 ```python
 async def read_file_snapshot(path: str, *, max_bytes: int) -> FileSnapshot: ...
 async def write_file(
-    path: str, content: str, *, mode: FileWriteMode,
-    expected_revision: str | None = None, max_bytes: int,
+    path: str,
+    content: str,
+    *,
+    mode: FileWriteMode,
+    expected_revision: str | None = None,
+    max_bytes: int,
 ) -> FileMutationResult: ...
 async def edit_file(
-    path: str, edit: TextEdit, *, expected_revision: str, max_bytes: int,
+    path: str,
+    edit: TextEdit,
+    *,
+    expected_revision: str,
+    max_bytes: int,
 ) -> FileMutationResult: ...
 ```
 
@@ -55,3 +63,8 @@ WorkspaceWritePermission(binding, paths) — неизменяемое разре
 ## Проверка и ограничения
 
 [Адресные тесты](../../tests/core/test_file_mutations.py) используют только in-memory исполнитель: они проверяют контракт и оркестрацию, но не доказывают атомарность реальной файловой системы или качество песочницы. Реализация Harness, полный механизм подтверждений, резервные копии, журнал и автоматическое восстановление не входят в этот этап.
+
+
+## История операций и compaction
+
+[Context Management](CONTEXT_MANAGEMENT.md) сохраняет исходные вызовы и результаты файловых операций в истории. Сжатие меняет только представление старого завершённого контекста; оно не является повтором записи, откатом или разрешением обойти проверку ревизии. Текущий незавершённый run защищён от сжатия.
