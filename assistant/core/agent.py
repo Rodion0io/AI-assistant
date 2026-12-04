@@ -41,6 +41,7 @@ from .contracts import (
     WorkspaceAccessError,
 )
 from .instructions.agents import AgentsLoader, InstructionError, relative_directory
+from .instructions.skills import LoadSkillTool, SkillError, SkillsCatalog
 from .state import RunState
 from .tools import ToolDispatcher, ToolRegistry
 from .tools.dispatcher import check_active, failure
@@ -66,13 +67,27 @@ class CoreAgent:
         event_sink: EventSink | None = None,
         tool_registry: ToolRegistry | None = None,
         instructions_loader: AgentsLoader | None = None,
+        skills_catalog: SkillsCatalog | None = None,
     ) -> None:
+        self._skills = skills_catalog
+        self._skills_enabled = (
+            skills_catalog is not None and "load_skill" in config.allowed_tool_names
+        )
         self._instructions_loader = instructions_loader
         self._config = replace(config)
         self._llm = llm_client
         self._history = history_store
         self._events = event_sink
         self._registry = tool_registry if tool_registry is not None else ToolRegistry()
+        skill_tool = self._registry.get("load_skill")
+        if skills_catalog is not None and (
+            not isinstance(skill_tool, LoadSkillTool) or skill_tool.catalog is not skills_catalog
+        ):
+            raise ValueError(
+                "CoreAgent and LoadSkillTool must share the same per-run skill catalog."
+            )
+        if isinstance(skill_tool, LoadSkillTool) and skill_tool.catalog is not skills_catalog:
+            raise ValueError("A registered LoadSkillTool requires its catalog in CoreAgent.")
         self._dispatcher = ToolDispatcher(self._registry, self._config)
 
     async def run(self, request: AgentRequest) -> AgentResult:
@@ -138,6 +153,8 @@ class CoreAgent:
     async def _execute(self, state: RunState) -> AgentResult:
         try:
             self._registry.validate_scope(state.request)
+            if self._skills is not None:
+                self._skills.claim(state.request)
             state.target_directory = relative_directory(state.request.target_directory)
             if self._instructions_loader is not None:
                 state.instruction_session = self._instructions_loader.new_session(state.request)
@@ -163,6 +180,11 @@ class CoreAgent:
                     state.workspace_instructions = await state.instruction_session.load(
                         state.target_directory
                     )
+                catalog_context = (
+                    await self._skills.context(state.request)
+                    if self._skills is not None and self._skills_enabled
+                    else None
+                )
                 definitions = self._registry.definitions(self._config.allowed_tool_names)
                 context = build_context(
                     self._config.instructions,
@@ -171,6 +193,7 @@ class CoreAgent:
                     self._config.max_context_chars,
                     definitions,
                     state.workspace_instructions,
+                    catalog_context,
                 )
                 self._check_deadline(state)
                 state.iterations += 1
@@ -218,7 +241,13 @@ class CoreAgent:
                     state.request.task_id, AgentStatus.COMPLETED, response.message.content
                 )
             return self._failed(state, "iteration_limit", "LLM iteration limit was reached.")
-        except (HistoryStoreError, LLMError, WorkspaceAccessError, InstructionError) as exc:
+        except (
+            HistoryStoreError,
+            LLMError,
+            WorkspaceAccessError,
+            InstructionError,
+            SkillError,
+        ) as exc:
             return AgentResult(state.request.task_id, AgentStatus.FAILED, error=exc.error)
         except ContextError as exc:
             return self._failed(state, exc.code, str(exc))
@@ -240,12 +269,23 @@ class CoreAgent:
             self._record(state, EventKind.TOOL_STARTED, {"tool_call_id": call.id})
             state.instructions_changed = False
             state.instruction_mutation_path = None
+            state.skill_mutation_path = None
 
             async def prepare(
                 tool: Tool,
                 arguments: Mapping[str, JsonValue],
                 context: ToolContext,
             ) -> ToolResult | None:
+                if self._skills is not None and self._skills_enabled:
+                    await self._skills.discover(context)
+                if isinstance(tool, (WriteFileTool, EditFileTool)) and self._skills_enabled:
+                    path = arguments.get("path")
+                    if isinstance(path, str):
+                        try:
+                            state.skill_mutation_path = relative_directory(path)
+                        except ValueError:
+                            # Preserve the filesystem tool's own invalid-path result.
+                            state.skill_mutation_path = None
                 session = state.instruction_session
                 if session is None:
                     return None
@@ -260,6 +300,7 @@ class CoreAgent:
                 if instructions != state.workspace_instructions:
                     state.workspace_instructions = instructions
                     state.instructions_changed = True
+                    state.skill_mutation_path = None
                     return failure(
                         context.tool_call_id,
                         "instruction_scope_changed",
@@ -284,6 +325,9 @@ class CoreAgent:
                 self._append_tool_result(state, ToolResult(call.id, False, error=exc.error))
                 raise
             finally:
+                if self._skills is not None and state.skill_mutation_path:
+                    self._skills.invalidate(state.skill_mutation_path)
+                    state.skill_mutation_path = None
                 if state.instruction_session is not None and state.instruction_mutation_path:
                     # Even a failed/timeout write may already have published data.
                     state.instruction_session.invalidate(state.instruction_mutation_path)
