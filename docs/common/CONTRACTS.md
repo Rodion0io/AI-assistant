@@ -6,7 +6,7 @@
 
 ## 1. Общие правила v0.1
 
-Core определяет общие модели и Protocol; Harness и Capabilities используют их, не создавая несовместимые копии. Python 3.12, dataclasses, enum, typing.Protocol и async I/O; публичные контракты используют только стандартную библиотеку. Изменения API согласуются с владельцем Core и потребителями; документация, код и тесты обновляются вместе.
+Core определяет общие модели и Protocol; Harness и Capabilities используют их, не создавая несовместимые копии. Python 3.12, dataclasses, enum, typing.Protocol и async I/O; общие публичные контракты в contracts.py используют только стандартную библиотеку. SDK-специфичный интерфейс транспорта MCP вынесен в компонент mcp. Изменения API согласуются с владельцем Core и потребителями; документация, код и тесты обновляются вместе.
 
 Идентификаторы user_id/conversation_id/task_id/tool_call_id — непрозрачные непустые строки. Harness генерирует глобально уникальный task_id и проверяет авторизацию пользователя и диалога. Время событий — UTC с явным timezone. JSON копируется на границах; frozen dataclass не замораживает вложенные контейнеры. Секреты не передаются модели и не включаются в ошибки/события.
 
@@ -83,7 +83,7 @@ DependencyError содержит OperationError. Подклассы: LLMError, H
 
 | Область | Требуется дальнейшее проектирование |
 | --- | --- |
-| MCP | Транспорт, lifecycle, обнаружение, namespaces, разрешения; адаптация к Tool |
+| MCP следующих этапов | Production stdio-Harness, локальный permission broker, дополнительные возможности/редакции; текущий tools-профиль описан ниже |
 | Compaction | Оценка окна, summary/checkpoint, сохранение исходной истории |
 | Долговременная память | MemoryItem, search/save_memory, векторный поиск, embeddings через шлюз |
 | Изменяющие инструменты | Политика разрешений и подтверждений, идемпотентность внешних эффектов |
@@ -138,3 +138,14 @@ Workspace-инструкции не являются системными и н�
 ShellRequest содержит binding, tool_call_id, command, shell, working_directory, timeout_s и max_output_chars. ShellResult содержит tool_call_id, stdout, stderr, exit_code и признаки timed_out/output_truncated/outcome_unknown. ShellPermission содержит binding, точные shells/working_directories и необязательный вложенный WorkspaceWritePermission. По умолчанию исполнение запрещено; дополнительно необходим allowlist. Инструкции не выдают прав. Cwd — начальный каталог, не файловая граница: Harness обеспечивает реальные read/write ACL, default-denied сеть, изоляцию и остановку потомков. Без вложенного разрешения workspace доступен только на чтение; при невозможности обеспечить права исполнитель отказывает до запуска.
 
 Ненулевой exit_code — ошибочный ToolResult с сохранённым ShellResult. Таймаут/сбой после старта может иметь неизвестный исход; отмена распространяется, повторов и отката нет. Core не запускает процессы на хосте. После shell-попытки кэши инструкций и навыков консервативно сбрасываются. Контракты, лимиты, lifecycle и обязательства Harness приведены в [SHELL_TOOLS.md](../core/SHELL_TOOLS.md). Production-исполнители и поддержка конкретной ОС пока не реализованы/не проверены.
+
+
+## 10. MCP tools-профиль
+
+В assistant.core.mcp опубликованы MCPServerConfig, MCPToolPolicy, MCPToolEffect, MCPClient, MCPTool, MCPClientError и IsolatedMCPTransport. Общие Agent/Tool/WorkspaceExecutor/ShellExecutor не изменены. В ToolRegistry добавлено readonly-свойство is_frozen, позволяющее сборке запретить позднее обнаружение.
+
+MCPClient является async context manager одного WorkspaceBinding/run; открытие и закрытие выполняются в одной задаче. register_tools(registry) обнаруживает/проверяет полный снимок до замораживания, затем публикует его без await. Схемы передаются без потери семантики и проверяются существующей Draft 2020-12 policy; outputSchema также валидируется локально. Полные namespaced имена строит tool_name(server_id, remote_name).
+
+Конфигурация/токены/политики поступают только от доверенной сборки. Обнаружение и annotations не дают разрешения: необходимы allowlist и отдельная политика имени инструмента. Локальные filesystem/shell MCP-действия остаются запрещены до production-брокера Harness, даже с вложенными грантами; существующие файловые и shell-разрешения не обходятся. Клиент не обслуживает server-initiated LLM/roots/user interaction.
+
+HTTP использует официальный SDK; stdio требует IsolatedMCPTransport.open(config) → SDK Transport с неизменным binding. Harness отвечает за изоляцию, процесс, JSON Lines, ACL и lifecycle. В Core нет host-spawn или fallback. Профиль, поля, таймауты, нормализация и ограничения описаны в [MCP_CLIENT.md](../core/MCP_CLIENT.md).

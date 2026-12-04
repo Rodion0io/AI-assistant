@@ -134,6 +134,10 @@ class ToolRegistry:
             raise ValueError("workspace binding must be a WorkspaceBinding or None")
         self._entries[snapshot.name] = _Entry(tool, snapshot, binding, validate)
 
+    @property
+    def is_frozen(self) -> bool:
+        return self._frozen
+
     def freeze(self) -> None:
         self._frozen = True
 
