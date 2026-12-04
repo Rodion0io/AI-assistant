@@ -398,6 +398,119 @@ class WorkspaceWritePermission:
             _nonempty(path=path)
 
 
+class ShellType(StrEnum):
+    """Protocol identities, not claims of installed or validated OS adapters."""
+
+    BASH = "bash"
+    POWERSHELL = "pwsh"
+    ZSH = "zsh"
+
+
+@dataclass(frozen=True, slots=True)
+class ShellPermission:
+    """Trusted per-run execution grant; cwd is not a filesystem access boundary.
+
+    Harness separately enforces workspace read ACLs, exact write paths from the
+    nested grant, process/resource isolation and default-denied network access.
+    This Python object is not proof of authorization across a service boundary.
+    """
+
+    binding: WorkspaceBinding
+    shells: tuple[ShellType, ...]
+    working_directories: tuple[str, ...]
+    write_permission: WorkspaceWritePermission | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, WorkspaceBinding):
+            raise ValueError("shell permission requires a WorkspaceBinding")
+        if (
+            not isinstance(self.shells, tuple)
+            or any(not isinstance(shell, ShellType) for shell in self.shells)
+            or len(set(self.shells)) != len(self.shells)
+        ):
+            raise ValueError("shells must be an immutable tuple of unique ShellType values")
+        if not isinstance(self.working_directories, tuple) or any(
+            not isinstance(path, str) or not path.strip() for path in self.working_directories
+        ):
+            raise ValueError("working_directories must be an immutable tuple of nonempty paths")
+        if self.write_permission is not None and (
+            not isinstance(self.write_permission, WorkspaceWritePermission)
+            or self.write_permission.binding != self.binding
+        ):
+            raise ValueError("workspace write grant must belong to the same run")
+
+
+@dataclass(frozen=True, slots=True)
+class ShellRequest:
+    binding: WorkspaceBinding
+    tool_call_id: str
+    command: str
+    shell: ShellType
+    working_directory: str = "."
+    timeout_s: float = 30
+    max_output_chars: int = 32_000
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, WorkspaceBinding) or not isinstance(self.shell, ShellType):
+            raise ValueError("shell request requires binding and ShellType")
+        if (
+            not all(
+                isinstance(value, str) and value.strip()
+                for value in (
+                    self.tool_call_id,
+                    self.command,
+                    self.working_directory,
+                )
+            )
+            or "\x00" in self.command
+        ):
+            raise ValueError("shell request fields must be nonempty text without command NUL")
+        if (
+            isinstance(self.timeout_s, bool)
+            or not isinstance(self.timeout_s, (int, float))
+            or (not isfinite(self.timeout_s) or self.timeout_s <= 0)
+        ):
+            raise ValueError("shell timeout must be finite and positive")
+        if (
+            isinstance(self.max_output_chars, bool)
+            or not isinstance(self.max_output_chars, int)
+            or (self.max_output_chars < 1)
+        ):
+            raise ValueError("shell output limit must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class ShellResult:
+    tool_call_id: str
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: int | None = None
+    timed_out: bool = False
+    output_truncated: bool = False
+    outcome_unknown: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool_call_id, str) or not self.tool_call_id.strip():
+            raise ValueError("shell result requires a tool call ID")
+        if not isinstance(self.stdout, str) or not isinstance(self.stderr, str):
+            raise ValueError("shell output must be text")
+        if self.exit_code is not None and (
+            isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int)
+        ):
+            raise ValueError("exit_code must be an integer or None")
+        if any(
+            not isinstance(value, bool)
+            for value in (
+                self.timed_out,
+                self.output_truncated,
+                self.outcome_unknown,
+            )
+        ):
+            raise ValueError("shell result flags must be booleans")
+        if self.exit_code is None and not (self.timed_out or self.outcome_unknown):
+            raise ValueError("missing exit code requires a timeout or unknown outcome")
+
+
 class Agent(Protocol):
     async def run(self, request: AgentRequest) -> AgentResult:
         """Return terminal result; propagate external asyncio.CancelledError."""
@@ -458,7 +571,8 @@ class InstructionScopedTool(Tool, Protocol):
     def instruction_directory(self, arguments: Mapping[str, JsonValue]) -> str:
         """Return workspace-relative instruction scope without I/O, after validation.
 
-        File operations return the parent, directory operations their target.
+        File operations return the parent, directory operations their target,
+        shell operations their initial working directory.
         This method does not grant permissions or change path resolution.
         """
         ...
@@ -523,6 +637,40 @@ class WritableWorkspaceExecutor(WorkspaceExecutor, Protocol):
         Count overlapping matches too. Reject missing/ambiguous matches, then
         apply once, checking resulting UTF-8 bytes before a single publication.
         Preserve newlines; never perform fuzzy matching or expose intermediate data.
+        """
+        ...
+
+
+class ShellExecutor(Protocol):
+    @property
+    def binding(self) -> WorkspaceBinding:
+        """Immutable per-run identity; never reuse an executor across runs/users."""
+        ...
+
+    @property
+    def available_shells(self) -> tuple[ShellType, ...]:
+        """Pure immutable capability metadata verified by Harness, no discovery I/O.
+
+        POWERSHELL means PowerShell 7 or later. Unsupported adapters must not be
+        advertised; an enum value alone does not establish OS compatibility.
+        """
+        ...
+
+    async def execute(
+        self,
+        request: ShellRequest,
+        *,
+        permission: ShellPermission,
+    ) -> ShellResult:
+        """Execute exactly once, exclusively inside the isolated Harness workspace.
+
+        Recheck binding, authorization, cwd and all ACLs independently. Enforce
+        timeout, bounded output capture and stop/reap descendants on cancellation;
+        propagate CancelledError. Never run on the host or retry/fallback. An
+        unavailable isolation/permission mechanism must fail closed. No write
+        grant means read-only workspace; a grant does not authorize other paths,
+        ancestor replacement, symlink/hardlink escapes, host resources or network.
+        Sanitize infrastructure exceptions; outputs are untrusted program data.
         """
         ...
 

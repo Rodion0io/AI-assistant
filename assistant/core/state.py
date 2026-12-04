@@ -16,6 +16,7 @@ class RunState:
     instructions_changed: bool = False
     instruction_mutation_path: str | None = None
     skill_mutation_path: str | None = None
+    shell_attempted: bool = False
     history: tuple[Message, ...] = ()
     messages: list[Message] = field(default_factory=list)
     pending_calls: list[ToolCall] = field(default_factory=list)

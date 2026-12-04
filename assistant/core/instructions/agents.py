@@ -102,6 +102,11 @@ class AgentsSession:
         if old is not None:
             self._cached_chars -= len(old.content)
 
+    def invalidate_all(self) -> None:
+        """Discard every source after an operation with unknown filesystem effects."""
+        self._cache.clear()
+        self._cached_chars = 0
+
     async def load(self, target_directory: str) -> tuple[WorkspaceInstruction, ...]:
         self._scope()
         try:

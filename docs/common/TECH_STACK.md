@@ -115,3 +115,5 @@ Docker SDK относится к Harness. Его использование не
 Команды установки и offline-проверок настроены согласно [CONTRIBUTING.md](CONTRIBUTING.md). Архитектура и публичные контракты Core v0.1 утверждены отдельно в [спецификации Core](../core/ARCHITECTURE.md); контракты будущих версий требуют согласования.
 
 Поддержка SKILL.md реализована собственным каталогом и load_skill без агентных фреймворков. PyYAML 6.0.4 закреплена в pyproject.toml и uv.lock; ограничения безопасного YAML и Progressive Disclosure описаны в [SKILLS_LOADER.md](../core/SKILLS_LOADER.md).
+
+Shell-инструмент Core использует только стандартную библиотеку и внедрённый ShellExecutor, без локального запуска процессов. Протокольные bash/pwsh/zsh не являются заявлением о готовности production-адаптеров; их реализация и песочница принадлежат Harness. Детали — в [SHELL_TOOLS.md](../core/SHELL_TOOLS.md).

@@ -43,7 +43,7 @@ from .contracts import (
 from .instructions.agents import AgentsLoader, InstructionError, relative_directory
 from .instructions.skills import LoadSkillTool, SkillError, SkillsCatalog
 from .state import RunState
-from .tools import ToolDispatcher, ToolRegistry
+from .tools import ExecuteShellTool, ToolDispatcher, ToolRegistry
 from .tools.dispatcher import check_active, failure
 from .tools.filesystem import EditFileTool, WriteFileTool
 
@@ -270,6 +270,7 @@ class CoreAgent:
             state.instructions_changed = False
             state.instruction_mutation_path = None
             state.skill_mutation_path = None
+            state.shell_attempted = False
 
             async def prepare(
                 tool: Tool,
@@ -288,6 +289,7 @@ class CoreAgent:
                             state.skill_mutation_path = None
                 session = state.instruction_session
                 if session is None:
+                    state.shell_attempted = isinstance(tool, ExecuteShellTool)
                     return None
                 directory = state.target_directory
                 if isinstance(tool, InstructionScopedTool):
@@ -312,6 +314,7 @@ class CoreAgent:
                         path = relative_directory(path)
                         if path.rsplit("/", 1)[-1] == "AGENTS.md":
                             state.instruction_mutation_path = path
+                state.shell_attempted = isinstance(tool, ExecuteShellTool)
                 return None
 
             try:
@@ -325,6 +328,13 @@ class CoreAgent:
                 self._append_tool_result(state, ToolResult(call.id, False, error=exc.error))
                 raise
             finally:
+                if state.shell_attempted:
+                    # No string inspection can determine a shell command's file effects.
+                    if state.instruction_session is not None:
+                        state.instruction_session.invalidate_all()
+                    if self._skills is not None:
+                        self._skills.invalidate_all()
+                    state.shell_attempted = False
                 if self._skills is not None and state.skill_mutation_path:
                     self._skills.invalidate(state.skill_mutation_path)
                     state.skill_mutation_path = None

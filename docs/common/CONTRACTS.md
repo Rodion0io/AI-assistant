@@ -46,6 +46,7 @@ Tool calls принадлежат assistant-сообщению; tool_call_id —
 | InstructionScopedTool | Tool + instruction_directory(arguments) → str без I/O после валидации | Core / Capabilities |
 | WorkspaceExecutor | binding; async read_file(path) → str; async list_directory(path) → Sequence[FileEntry] | Harness |
 | WritableWorkspaceExecutor | WorkspaceExecutor + read_file_snapshot, write_file, edit_file; атомарные проверки и публикация | Harness |
+| ShellExecutor | binding, available_shells; async execute(request, *, permission) → ShellResult | Harness |
 | EventSink | async emit(event) → None | Harness |
 
 ### Agent и Harness worker
@@ -66,7 +67,7 @@ load_history возвращает независимую связную исто
 
 ### Tools и WorkspaceExecutor
 
-В реестр включаются только доверенные реализации; разрешённые имена задаются явным allowlist (по умолчанию пустым). По умолчанию — только инструменты без внешних изменений. Для write_file/edit_file дополнительно требуется доверенный WorkspaceWritePermission на конкретные пути текущего запуска. Проверка аргументов относится к диспетчеру; имена уникальны; вызовы последовательны. Схемы при регистрации и аргументы до исполнения проверяются jsonschema по Draft 2020-12; внешние ссылки запрещены, неподдерживаемые format отклоняются при регистрации. Точная политика — в [спецификации Core](../core/ARCHITECTURE.md). Локальная валидность схемы не подтверждает её совместимость с LLM-шлюзом. Результат связан с исходным tool_call_id.
+В реестр включаются только доверенные реализации; разрешённые имена задаются явным allowlist (по умолчанию пустым). По умолчанию — только инструменты без внешних изменений. Для write_file/edit_file требуется доверенный WorkspaceWritePermission на конкретные пути текущего запуска; для execute_shell — отдельный ShellPermission и исполняющий изолированный ShellExecutor. Проверка аргументов относится к диспетчеру; имена уникальны; вызовы последовательны. Схемы при регистрации и аргументы до исполнения проверяются jsonschema по Draft 2020-12; внешние ссылки запрещены, неподдерживаемые format отклоняются при регистрации. Точная политика — в [спецификации Core](../core/ARCHITECTURE.md). Локальная валидность схемы не подтверждает её совместимость с LLM-шлюзом. Результат связан с исходным tool_call_id.
 
 WorkspaceExecutor создаётся Harness заново для одного запуска и имеет неизменяемый WorkspaceBinding. Привязанные инструменты создаются для него, не переиспользуются между запусками и показывают ту же привязку через workspace_binding. None допускается только workspace-free инструменту. Core проверяет scope до run и диспетчеризации; инструмент — до I/O. Несовпадение user_id, conversation_id или task_id запрещает доступ с WorkspaceAccessError. Binding — проверяемая идентичность, не токен авторизации.
 
@@ -86,11 +87,11 @@ DependencyError содержит OperationError. Подклассы: LLMError, H
 | Compaction | Оценка окна, summary/checkpoint, сохранение исходной истории |
 | Долговременная память | MemoryItem, search/save_memory, векторный поиск, embeddings через шлюз |
 | Изменяющие инструменты | Политика разрешений и подтверждений, идемпотентность внешних эффектов |
-| Shell / пользовательский код | execute, ExecutionResult, оболочки, остановка процессов; только песочница |
+| Production Shell / пользовательский код | Реальные адаптеры ShellExecutor, песочница, остановка процессов и права ОС |
 | Восстановление | Журнал операций, checkpoints, возобновление после аварии |
 | События | context.compacted после реализации compaction |
 
-Это обязательные последующие возможности проекта там, где они требуются заданием, а не исключённые требования. Старые предварительные MemoryStore/ExecutionResult и методы исполнения не публикуются как API v0.1. Очередь на PostgreSQL принадлежит Harness; её внешний API и схема БД не входят в Core.
+Это обязательные последующие возможности проекта там, где они требуются заданием, а не исключённые требования. Старые предварительные MemoryStore/ExecutionResult не публикуются как API v0.1. Согласованные интерфейсы исполнения Shell описаны в разделе 9. Очередь на PostgreSQL принадлежит Harness; её внешний API и схема БД не входят в Core.
 
 ## 5. Разработка и совместимость
 
@@ -128,3 +129,12 @@ Workspace-инструкции не являются системными и н�
 Каталог обнаруживается только при разрешённом load_skill и передаёт модели name/description/source_path с номером поколения. Полное содержимое запрашивается через обычный native tool call. Автоматически сформированный блок каталога не сохраняется как user-сообщение; запрошенные результаты load_skill сохраняются как tool-история. Ни optional allowed-tools, ни текст навыка не изменяют разрешения.
 
 Попытки встроенных инструментов записи изменить файлы в настроенных коллекциях инвалидируют каталог и активации, включая неопределённый исход. При включённых AGENTS.md соблюдается существующая preflight-проверка области навыка. Формат, лимиты, правила дубликатов, кэширования и обязательства Harness описаны в [SKILLS_LOADER.md](../core/SKILLS_LOADER.md).
+
+
+## 9. Shell и OS Tools
+
+Обратно совместимо добавлены ShellExecutor, ShellType(bash/pwsh/zsh), ShellRequest, ShellResult и ShellPermission; они экспортируются из assistant.core. WorkspaceExecutor/WritableWorkspaceExecutor не менялись. ExecuteShellTool в assistant.core.tools реализует Tool и InstructionScopedTool, использует исключительно внедрённый ShellExecutor и объявляет область working_directory.
+
+ShellRequest содержит binding, tool_call_id, command, shell, working_directory, timeout_s и max_output_chars. ShellResult содержит tool_call_id, stdout, stderr, exit_code и признаки timed_out/output_truncated/outcome_unknown. ShellPermission содержит binding, точные shells/working_directories и необязательный вложенный WorkspaceWritePermission. По умолчанию исполнение запрещено; дополнительно необходим allowlist. Инструкции не выдают прав. Cwd — начальный каталог, не файловая граница: Harness обеспечивает реальные read/write ACL, default-denied сеть, изоляцию и остановку потомков. Без вложенного разрешения workspace доступен только на чтение; при невозможности обеспечить права исполнитель отказывает до запуска.
+
+Ненулевой exit_code — ошибочный ToolResult с сохранённым ShellResult. Таймаут/сбой после старта может иметь неизвестный исход; отмена распространяется, повторов и отката нет. Core не запускает процессы на хосте. После shell-попытки кэши инструкций и навыков консервативно сбрасываются. Контракты, лимиты, lifecycle и обязательства Harness приведены в [SHELL_TOOLS.md](../core/SHELL_TOOLS.md). Production-исполнители и поддержка конкретной ОС пока не реализованы/не проверены.

@@ -9,9 +9,11 @@ from .filesystem import (
     WriteFileTool,
 )
 from .registry import ToolRegistry
+from .shell import ExecuteShellTool
 
 __all__ = [
     "DirectoryTreeTool",
+    "ExecuteShellTool",
     "EditFileTool",
     "WriteFileTool",
     "ListDirectoryTool",

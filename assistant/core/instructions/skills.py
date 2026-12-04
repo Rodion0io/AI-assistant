@@ -226,11 +226,15 @@ class SkillsCatalog:
     def invalidate(self, path: str) -> None:
         path = relative_directory(path)
         if any(root == "." or path.startswith(root + "/") for root in self.directories):
-            self._dirty = True
-            self._generation += 1
-            self._entries.clear()
-            self._fingerprints.clear()
-            self._activated.clear()
+            self.invalidate_all()
+
+    def invalidate_all(self) -> None:
+        """Keep the cumulative budget while discarding all potentially stale snapshots."""
+        self._dirty = True
+        self._generation += 1
+        self._entries.clear()
+        self._fingerprints.clear()
+        self._activated.clear()
 
     def _spend(self, size: int) -> None:
         self._spent_chars += size
