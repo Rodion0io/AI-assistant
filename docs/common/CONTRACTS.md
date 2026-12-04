@@ -14,7 +14,7 @@ Core определяет общие модели и Protocol; Harness и Capabi
 
 | Модель | Поля / назначение |
 | --- | --- |
-| AgentRequest | task_id, user_id, conversation_id, text |
+| AgentRequest | task_id, user_id, conversation_id, text, target_directory="." |
 | AgentResult | task_id, status, text, error; успех требует text без error, отказ/отмена требуют error |
 | AgentConfig | model, instructions; max_iterations=20; таймауты и лимиты; allowed_tool_names=() |
 | Message | role, content, tool_calls (кортеж), tool_call_id |
@@ -43,6 +43,7 @@ Tool calls принадлежат assistant-сообщению; tool_call_id —
 | LLMClient | async complete(messages, tools, *, model) → LLMResponse | Core, клиент шлюза |
 | HistoryStore | async load_history(user_id, conversation_id) → Sequence[Message]; async commit_run(request, messages, result) → None | Harness |
 | Tool | definition; workspace_binding; async execute(arguments, context) → ToolResult | Core / Capabilities |
+| InstructionScopedTool | Tool + instruction_directory(arguments) → str без I/O после валидации | Core / Capabilities |
 | WorkspaceExecutor | binding; async read_file(path) → str; async list_directory(path) → Sequence[FileEntry] | Harness |
 | WritableWorkspaceExecutor | WorkspaceExecutor + read_file_snapshot, write_file, edit_file; атомарные проверки и публикация | Harness |
 | EventSink | async emit(event) → None | Harness |
@@ -82,7 +83,7 @@ DependencyError содержит OperationError. Подклассы: LLMError, H
 | Область | Требуется дальнейшее проектирование |
 | --- | --- |
 | MCP | Транспорт, lifecycle, обнаружение, namespaces, разрешения; адаптация к Tool |
-| AGENTS.md / SKILL.md | Поиск через безопасный исполнитель, область действия, приоритеты, применение навыков |
+| SKILL.md | Поиск через безопасный исполнитель, метаданные, область действия и применение навыков |
 | Compaction | Оценка окна, summary/checkpoint, сохранение исходной истории |
 | Долговременная память | MemoryItem, search/save_memory, векторный поиск, embeddings через шлюз |
 | Изменяющие инструменты | Политика разрешений и подтверждений, идемпотентность внешних эффектов |
@@ -108,3 +109,14 @@ read_file_snapshot(path, *, max_bytes) возвращает связный сн�
 read_file с include_revision=true предоставляет снимок модели, обычное чтение остаётся совместимым. Ревизия — безопасный непрозрачный токен 1–256 символов [A-Za-z0-9_-], новое поколение при каждой публикации. Разрешение передаётся только конструктору инструмента доверенной сборкой; дополнительно сохраняется allowlist. Наличие инструмента в реестре не разрешает запись.
 
 Подробные правила ошибок, атомарности, конкурентности, неизвестного исхода при отмене и обязательства Harness изложены в [согласованной спецификации файловых изменений](../core/FILE_MUTATIONS_PROPOSAL.md). Это не реализация песочницы и не полная политика интерактивных подтверждений.
+
+
+## 7. Иерархические workspace-инструкции
+
+Согласованы AgentRequest.target_directory со значением по умолчанию "." и расширяющий Protocol InstructionScopedTool.instruction_directory(arguments). Старые четырёхпозиционные запросы и Tool без расширения совместимы. Каталог определяет область инструкций, но не меняет базу путей инструментов или разрешения.
+
+CoreAgent принимает необязательный instructions_loader: AgentsLoader через DI. Загрузчик использует неизменённый WorkspaceExecutor и WorkspaceBinding, создаёт изолированную сессию кэша для каждого run. WorkspaceInstruction(source_path, scope_directory, content) и AgentsLoader доступны из assistant.core.instructions. Общие модели запроса и InstructionScopedTool экспортируются из assistant.core.
+
+Применимый набор загружается до LLM и до операции в новой области. Если он не изменился, отдельного перепланирования нет. Если изменился, текущий вызов получает instruction_scope_changed без исполнения, остаток пакета — not_executed, а следующий LLM-запрос получает обновлённый контекст в пределах прежних max_iterations/deadline. Ошибка загрузки запрещает выполнение операции. Уже исполненные действия автоматически не повторяются.
+
+Workspace-инструкции не являются системными и не сохраняются как пользовательские сообщения истории. Снимки файлов/отсутствия кэшируются в пределах run; попытки записи AGENTS.md встроенными инструментами инвалидируют источник даже при неизвестном исходе. Полная семантика лимитов, актуальности, безопасности и ограничений — в [AGENTS_LOADER.md](../core/AGENTS_LOADER.md).

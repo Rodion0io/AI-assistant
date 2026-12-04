@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from typing import cast
@@ -11,12 +12,14 @@ from ..contracts import (
     AgentRequest,
     JsonValue,
     OperationError,
+    Tool,
     ToolCall,
     ToolContext,
     ToolExecutionError,
     ToolResult,
     WorkspaceAccessError,
 )
+from ..instructions.agents import InstructionError
 from .registry import ToolRegistry
 
 
@@ -56,6 +59,10 @@ class ToolDispatcher:
         request: AgentRequest,
         *,
         deadline: float,
+        before_execute: Callable[
+            [Tool, Mapping[str, JsonValue], ToolContext], Awaitable[ToolResult | None]
+        ]
+        | None = None,
     ) -> ToolResult:
         check_active(deadline)
         self._registry.freeze()
@@ -91,12 +98,17 @@ class ToolDispatcher:
         try:
             async with asyncio.timeout_at(operation_deadline):
                 check_active(deadline)
+                if before_execute is not None:
+                    deferred = await before_execute(tool, detached_arguments, context)
+                    if deferred is not None:
+                        return self._normalize(call.id, deferred)
+                check_active(deadline)
                 result = await tool.execute(detached_arguments, context)
             check_active(deadline)
             if asyncio.get_running_loop().time() >= operation_deadline:
                 raise TimeoutError
             return self._normalize(call.id, result)
-        except WorkspaceAccessError:
+        except (WorkspaceAccessError, InstructionError):
             raise
         except TimeoutError:
             check_active(deadline)

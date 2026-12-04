@@ -107,6 +107,7 @@ class AgentRequest:
     user_id: str
     conversation_id: str
     text: str
+    target_directory: str = "."
 
     def __post_init__(self) -> None:
         _nonempty(task_id=self.task_id, user_id=self.user_id, conversation_id=self.conversation_id)
@@ -449,6 +450,17 @@ class Tool(Protocol):
         context: ToolContext,
     ) -> ToolResult:
         """Use validated arguments; bound tools check identity before workspace I/O."""
+        ...
+
+
+@runtime_checkable
+class InstructionScopedTool(Tool, Protocol):
+    def instruction_directory(self, arguments: Mapping[str, JsonValue]) -> str:
+        """Return workspace-relative instruction scope without I/O, after validation.
+
+        File operations return the parent, directory operations their target.
+        This method does not grant permissions or change path resolution.
+        """
         ...
 
 

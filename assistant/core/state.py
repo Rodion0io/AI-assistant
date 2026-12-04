@@ -3,12 +3,18 @@
 from dataclasses import dataclass, field
 
 from .contracts import AgentEvent, AgentRequest, AgentResult, Message, TokenUsage, ToolCall
+from .instructions.agents import AgentsSession, WorkspaceInstruction
 
 
 @dataclass(slots=True)
 class RunState:
     request: AgentRequest
     deadline: float
+    instruction_session: AgentsSession | None = None
+    workspace_instructions: tuple[WorkspaceInstruction, ...] = ()
+    target_directory: str = "."
+    instructions_changed: bool = False
+    instruction_mutation_path: str | None = None
     history: tuple[Message, ...] = ()
     messages: list[Message] = field(default_factory=list)
     pending_calls: list[ToolCall] = field(default_factory=list)

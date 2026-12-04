@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -25,6 +26,7 @@ from .contracts import (
     FinishReason,
     HistoryStore,
     HistoryStoreError,
+    InstructionScopedTool,
     JsonValue,
     LLMClient,
     LLMError,
@@ -33,12 +35,16 @@ from .contracts import (
     MessageRole,
     OperationError,
     TokenUsage,
+    Tool,
+    ToolContext,
     ToolResult,
     WorkspaceAccessError,
 )
+from .instructions.agents import AgentsLoader, InstructionError, relative_directory
 from .state import RunState
 from .tools import ToolDispatcher, ToolRegistry
 from .tools.dispatcher import check_active, failure
+from .tools.filesystem import EditFileTool, WriteFileTool
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +65,9 @@ class CoreAgent:
         history_store: HistoryStore,
         event_sink: EventSink | None = None,
         tool_registry: ToolRegistry | None = None,
+        instructions_loader: AgentsLoader | None = None,
     ) -> None:
+        self._instructions_loader = instructions_loader
         self._config = replace(config)
         self._llm = llm_client
         self._history = history_store
@@ -130,6 +138,12 @@ class CoreAgent:
     async def _execute(self, state: RunState) -> AgentResult:
         try:
             self._registry.validate_scope(state.request)
+            state.target_directory = relative_directory(state.request.target_directory)
+            if self._instructions_loader is not None:
+                state.instruction_session = self._instructions_loader.new_session(state.request)
+                state.workspace_instructions = await state.instruction_session.load(
+                    state.target_directory
+                )
             try:
                 async with asyncio.timeout(self._config.history_timeout_s):
                     history = await self._history.load_history(
@@ -145,6 +159,10 @@ class CoreAgent:
             state.messages.append(Message(MessageRole.USER, state.request.text))
             while state.iterations < self._config.max_iterations:
                 self._check_deadline(state)
+                if state.instruction_session is not None:
+                    state.workspace_instructions = await state.instruction_session.load(
+                        state.target_directory
+                    )
                 definitions = self._registry.definitions(self._config.allowed_tool_names)
                 context = build_context(
                     self._config.instructions,
@@ -152,6 +170,7 @@ class CoreAgent:
                     state.messages,
                     self._config.max_context_chars,
                     definitions,
+                    state.workspace_instructions,
                 )
                 self._check_deadline(state)
                 state.iterations += 1
@@ -199,7 +218,7 @@ class CoreAgent:
                     state.request.task_id, AgentStatus.COMPLETED, response.message.content
                 )
             return self._failed(state, "iteration_limit", "LLM iteration limit was reached.")
-        except (HistoryStoreError, LLMError, WorkspaceAccessError) as exc:
+        except (HistoryStoreError, LLMError, WorkspaceAccessError, InstructionError) as exc:
             return AgentResult(state.request.task_id, AgentStatus.FAILED, error=exc.error)
         except ContextError as exc:
             return self._failed(state, exc.code, str(exc))
@@ -219,14 +238,60 @@ class CoreAgent:
             call = state.pending_calls[0]
             state.active_tool_call_id = call.id
             self._record(state, EventKind.TOOL_STARTED, {"tool_call_id": call.id})
+            state.instructions_changed = False
+            state.instruction_mutation_path = None
+
+            async def prepare(
+                tool: Tool,
+                arguments: Mapping[str, JsonValue],
+                context: ToolContext,
+            ) -> ToolResult | None:
+                session = state.instruction_session
+                if session is None:
+                    return None
+                directory = state.target_directory
+                if isinstance(tool, InstructionScopedTool):
+                    try:
+                        directory = relative_directory(tool.instruction_directory(arguments))
+                    except Exception:
+                        raise InstructionError() from None
+                instructions = await session.load(directory)
+                state.target_directory = directory
+                if instructions != state.workspace_instructions:
+                    state.workspace_instructions = instructions
+                    state.instructions_changed = True
+                    return failure(
+                        context.tool_call_id,
+                        "instruction_scope_changed",
+                        "Not executed: review the updated workspace instructions.",
+                    )
+                if isinstance(tool, (WriteFileTool, EditFileTool)):
+                    path = arguments.get("path")
+                    if isinstance(path, str):
+                        path = relative_directory(path)
+                        if path.rsplit("/", 1)[-1] == "AGENTS.md":
+                            state.instruction_mutation_path = path
+                return None
+
             try:
                 result = await self._dispatcher.dispatch(
-                    call, state.request, deadline=state.deadline
+                    call,
+                    state.request,
+                    deadline=state.deadline,
+                    before_execute=prepare,
                 )
-            except WorkspaceAccessError as exc:
+            except (WorkspaceAccessError, InstructionError) as exc:
                 self._append_tool_result(state, ToolResult(call.id, False, error=exc.error))
                 raise
+            finally:
+                if state.instruction_session is not None and state.instruction_mutation_path:
+                    # Even a failed/timeout write may already have published data.
+                    state.instruction_session.invalidate(state.instruction_mutation_path)
+                    state.instruction_mutation_path = None
             self._append_tool_result(state, result)
+            if state.instructions_changed:
+                self._close_pending(state)
+                return
 
     def _append_tool_result(self, state: RunState, result: ToolResult) -> None:
         state.messages.append(tool_result_message(result))

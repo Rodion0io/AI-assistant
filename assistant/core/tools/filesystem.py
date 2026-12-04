@@ -120,6 +120,10 @@ class _WorkspaceTool(ABC):
     @abstractmethod
     def definition(self) -> ToolDefinition: ...
 
+    def instruction_directory(self, arguments: Mapping[str, JsonValue]) -> str:
+        path = _path(arguments.get("path", "."))
+        return str(PurePosixPath(path).parent)
+
     def _scope(self, context: ToolContext) -> None:
         self.workspace_binding.require_match(context)
         task = asyncio.current_task()
@@ -358,6 +362,9 @@ class ReadFileTool(_WorkspaceTool):
 
 
 class ListDirectoryTool(_WorkspaceTool):
+    def instruction_directory(self, arguments: Mapping[str, JsonValue]) -> str:
+        return _path(arguments.get("path", "."))
+
     def __init__(
         self,
         executor: WorkspaceExecutor,
