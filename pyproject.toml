@@ -7,6 +7,8 @@ dependencies = [
     "httpx==0.29.0",
     "jsonschema==4.26.0",
     "mcp==2.3.0",
+    "psycopg-pool==3.3.3",
+    "psycopg[binary]==3.3.9",
     "pyyaml==6.0.4",
     "tiktoken==0.14.0",
 ]
