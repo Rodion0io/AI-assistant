@@ -68,7 +68,7 @@ tiktoken==0.14.0 разрешён владельцем проекта, уста�
 | SQLAlchemy + Alembic | Работа со схемой БД и миграциями |
 | PostgreSQL | Основа очереди задач |
 | FastAPI + Uvicorn | HTTP-интерфейс приложения и ASGI-сервер |
-| aiogram 3 | Telegram-интерфейс |
+| aiogram 3 | Реализован [личный Telegram-бот](../harness/TELEGRAM.md) |
 | CLI | Интерфейс командной строки |
 | Docker SDK | Управление контейнерной средой исполнения |
 | OpenTelemetry + Phoenix | Наблюдаемость |
