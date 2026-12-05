@@ -74,6 +74,7 @@ async def run_agent(
     agent_config = AgentConfig(
         model=gateway_config.model,
         instructions=await build_instructions(request, instructions, long_term),
+        llm_timeout_s=gateway_config.timeout_s,
         allowed_tool_names=allowed,
         context=context,
     )

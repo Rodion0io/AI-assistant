@@ -5,7 +5,7 @@
 ## Компоненты и архитектура
 
 - **Core** — собственный Agent Loop и native tool calling, клиент LLM-шлюза, инструменты, загрузчики инструкций, MCP tools-клиент, управление контекстом и compaction.
-- **Harness** — шлюз, постоянное хранение, очередь, пользовательские каналы, изолированные исполнители и наблюдаемость. Реализованы [LLM-шлюз](docs/harness/GATEWAY.md) и [память](docs/harness/MEMORY.md); остальное — в работе. Запуск и проверка — [RUNNING.md](docs/harness/RUNNING.md). Подключение интерфейсов — [CHANNELS.md](docs/harness/CHANNELS.md).
+- **Harness** — шлюз, постоянное хранение, очередь, пользовательские каналы, изолированные исполнители и наблюдаемость. Реализованы [LLM-шлюз](docs/harness/GATEWAY.md), [память](docs/harness/MEMORY.md) и [личный Telegram-бот](docs/harness/TELEGRAM.md). Запуск инфраструктуры — [RUNNING.md](docs/harness/RUNNING.md).
 - **Capabilities** — прикладные инструменты поиска, напоминаний, календарей и GitHub. Реализуются участниками команды через публичные контракты Core.
 
 Поток работы: канал → очередь/worker Harness → Core → LLM-шлюз → инструменты → ответ и атомарное сохранение. Core не импортирует конкретные Harness/Capabilities; зависимости связывает доверенная сборка. Команды агента выполняются только изолированным исполнителем Harness, без fallback на хост.
@@ -18,6 +18,7 @@ assistant/
 ├── harness/
 │   ├── gateway/          # LiteLLM: клиенты, эмбеддинги, ключи/бюджеты, учёт, admin CLI
 │   ├── memory/           # История диалогов и долговременная память (PostgreSQL + pgvector)
+│   ├── telegram_bot.py   # Личный чат с ассистентом в Telegram
 │   └── agent.py          # Сборка: Core + шлюз + память
 └── dev_cli.py            # Временный CLI: диалог и demo_echo
 tests/                  # Автоматические offline-тесты и явные тестовые адаптеры
@@ -41,6 +42,12 @@ uv sync --locked
 ```
 
 Docker/Docker Compose, LiteLLM Proxy, PostgreSQL/pgvector и стек наблюдаемости относятся к целевой инфраструктуре Harness. Для offline-тестов они не нужны.
+
+## Telegram-бот
+
+Для повторения проверенного локального запуска используйте [инструкцию для Windows с Qwen 1.7B](docs/harness/LOCAL_QWEN_WINDOWS.md).
+
+Бот принимает текст из личного чата владельца, отправляет запросы через LiteLLM и хранит историю в PostgreSQL. Для запуска понадобятся токен от BotFather, числовой Telegram ID владельца и виртуальный ключ шлюза. См. [пошаговую настройку для PowerShell](docs/harness/TELEGRAM.md).
 
 ## Development CLI
 

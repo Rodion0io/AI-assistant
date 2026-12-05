@@ -32,7 +32,7 @@ flowchart TD
 
 ## 3. Структура репозитория
 
-Ниже показана структура проекта. Созданы публичные контракты Core, архитектурная спецификация, тесты и конфигурация Python. Реализованы Agent Loop, реестр и диспетчер Native Tool Calling, собственный HTTP-клиент шлюза; политика Draft 2020-12, локальных ссылок и format определена в [спецификации Core](../core/ARCHITECTURE.md). В Harness реализованы [LLM-шлюз](../harness/GATEWAY.md) и [память](../harness/MEMORY.md); интерфейсы, очередь задач, песочница и наблюдаемость Harness, а также Capabilities ещё не реализованы. Подключение интерфейсов к шлюзу и памяти — [CHANNELS.md](../harness/CHANNELS.md). Для ручной проверки доступен временный [Development CLI](DEVELOPMENT_CLI.md) вне Core.
+Ниже показана структура проекта. Созданы публичные контракты Core, архитектурная спецификация, тесты и конфигурация Python. Реализованы Agent Loop, реестр и диспетчер Native Tool Calling, собственный HTTP-клиент шлюза; политика Draft 2020-12, локальных ссылок и format определена в [спецификации Core](../core/ARCHITECTURE.md). В Harness реализованы [LLM-шлюз](../harness/GATEWAY.md), [память](../harness/MEMORY.md) и [личный Telegram-бот](../harness/TELEGRAM.md). Общая очередь, песочница, наблюдаемость и Capabilities остаются задачами следующих этапов. Подключение интерфейсов к шлюзу и памяти — [CHANNELS.md](../harness/CHANNELS.md). Для ручной проверки доступен временный [Development CLI](DEVELOPMENT_CLI.md) вне Core.
 
 ```text
 AI-assistant/

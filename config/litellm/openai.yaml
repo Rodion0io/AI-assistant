@@ -1,0 +1,30 @@
+model_list:
+  - model_name: assistant-default
+    litellm_params:
+      model: openai/gpt-5.4-mini
+      api_key: os.environ/OPENAI_API_KEY
+      timeout: 30
+
+router_settings:
+  num_retries: 0
+  timeout: 30
+
+litellm_settings:
+  json_logs: true
+  max_budget: 20
+  budget_duration: 30d
+  default_key_generate_params:
+    max_budget: 5
+    budget_duration: 30d
+    models: ["assistant-default"]
+  upperbound_key_generate_params:
+    max_budget: 20
+    budget_duration: 30d
+    rpm_limit: 120
+    tpm_limit: 200000
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_prompts_in_spend_logs: false
+  maximum_spend_logs_retention_period: 30d

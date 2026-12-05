@@ -24,6 +24,8 @@ model_list:
     litellm_params:
       model: ollama_chat/qwen3:1.7b
       api_base: os.environ/OLLAMA_API_BASE
+      # Leave the output budget for the visible reply.
+      reasoning_effort: none
       timeout: 60
     model_info:
       mode: chat

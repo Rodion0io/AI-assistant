@@ -114,6 +114,19 @@ class PostgresHistoryStore:
         self._db = database
 
     # ------------------------------------------------------------------ reads
+    async def count_messages(self, user_id: str, conversation_id: str) -> int:
+        """Return the number of original messages stored for one dialogue."""
+        try:
+            async with self._db.connection() as conn:
+                cursor = await conn.execute(
+                    "SELECT message_count FROM conversations "
+                    "WHERE user_id = %s AND conversation_id = %s",
+                    (user_id, conversation_id),
+                )
+                row = await cursor.fetchone()
+        except psycopg.Error:
+            raise _unavailable() from None
+        return int(row[0]) if row is not None else 0
 
     async def load_history(self, user_id: str, conversation_id: str) -> Sequence[Message]:
         return (await self.load_context_snapshot(user_id, conversation_id)).messages
