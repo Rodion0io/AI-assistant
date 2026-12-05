@@ -103,7 +103,9 @@ class _BoundedHTTPTransport(httpx2.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         response = await self._inner.handle_async_request(request)
-        if "application/json" in response.headers.get("content-type", ""):
+        # Mirror the pinned SDK's JSON dispatch, including case and parameters.
+        # SSE remains event-bounded by the SDK rather than capped as a whole stream.
+        if response.headers.get("content-type", "").lower().startswith("application/json"):
             if response.is_stream_consumed:
                 if len(response.content) > self._maximum:
                     await response.aclose()

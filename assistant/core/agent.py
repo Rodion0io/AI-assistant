@@ -237,6 +237,9 @@ class CoreAgent:
                         "input_budget": self._config.context.input_budget,
                     }
                 self._record(state, EventKind.LLM_REQUESTED, request_payload)
+                previous_usage = state.usage
+                # Until a validated reply arrives the attempted request's cost is unknown.
+                state.usage = None
                 try:
                     async with asyncio.timeout(self._config.llm_timeout_s):
                         if self._config.context is not None:
@@ -268,6 +271,7 @@ class CoreAgent:
                 self._check_deadline(state)
                 self._validate_response(response)
                 response = deepcopy(response)
+                state.usage = previous_usage
                 self._accumulate_usage(state, response.usage)
                 self._record_response(state, response)
                 calls = response.message.tool_calls
@@ -420,6 +424,8 @@ class CoreAgent:
             self._record(state, EventKind.LLM_REQUESTED, {"purpose": "compaction"})
             assert isinstance(self._llm, TokenLimitedLLMClient)
             received_usage = False
+            previous_usage = state.usage
+            state.usage = None
             try:
                 async with asyncio.timeout(self._config.llm_timeout_s):
                     response = await self._llm.complete_with_budget(
@@ -430,6 +436,7 @@ class CoreAgent:
                     )
                 self._check_deadline(state)
                 self._validate_response(response)
+                state.usage = previous_usage
                 self._accumulate_usage(state, response.usage)
                 received_usage = True
                 self._record_response(state, response)
@@ -687,15 +694,16 @@ class CoreAgent:
                         state.request, state.commit_messages, state.commit_result
                     )
             state.committed = True
-        except HistoryStoreError:
-            raise
+        except HistoryStoreError as exc:
+            # Keep the error type/payload, but suppress an adapter's unsafe cause chain.
+            raise exc from None
         except Exception as exc:
             raise HistoryStoreError(
                 OperationError(
                     "history_timeout" if isinstance(exc, TimeoutError) else "history_unavailable",
                     "History commit could not be confirmed.",
                 )
-            ) from exc
+            ) from None
 
     def _record(
         self,

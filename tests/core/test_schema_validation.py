@@ -328,3 +328,190 @@ async def test_nested_arguments_are_validated_before_tool_execution_without_raw_
 def test_empty_enum_is_valid_but_accepts_no_arguments() -> None:
     registry, _ = register({"enum": []})
     assert not registry.validate_arguments("echo", {})
+
+
+def test_invalid_schema_traceback_does_not_disclose_original_schema() -> None:
+    import traceback
+
+    marker = "SCHEMA_DIAGNOSTIC_CONTROL_SECRET"
+    with pytest.raises(ValueError) as caught:
+        register({"type": marker})
+    assert marker not in str(caught.value)
+    assert marker not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "^(a+)+$",
+        "(a|aa)+$",
+        "a+$",
+        r"^(a)\1$",
+        "(?=a)a",
+        "^a+a+$",
+        "^a{1,99999}$",
+    ],
+)
+def test_unsafe_regex_is_rejected_at_registration(pattern: str) -> None:
+    with pytest.raises(ValueError):
+        register({"properties": {"text": {"pattern": pattern}}})
+    with pytest.raises(ValueError):
+        register({"patternProperties": {pattern: {"type": "string"}}})
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "size",
+        "depth",
+        "width",
+        "enum",
+        "composition",
+        "cycle",
+        "expansion",
+        "unknown",
+        "nested_dialect",
+    ],
+)
+def test_schema_profile_admission_limits(case: str) -> None:
+    schema: dict[str, JsonValue] = {"type": "object"}
+    if case == "size":
+        schema["description"] = "x" * 64001
+    elif case == "depth":
+        for _ in range(20):
+            schema = {"properties": {"x": schema}}
+    elif case == "width":
+        schema["properties"] = {str(i): {} for i in range(257)}
+    elif case == "enum":
+        schema["enum"] = list(range(65))
+    elif case == "composition":
+        schema["allOf"] = [{} for _ in range(9)]
+    elif case == "cycle":
+        schema["$ref"] = "#"
+    elif case == "expansion":
+        definitions: dict[str, JsonValue] = {"leaf": {"type": "object"}}
+        previous = "leaf"
+        for index in range(4):
+            name = f"level{index}"
+            definitions[name] = {"allOf": [{"$ref": f"#/$defs/{previous}"} for _ in range(8)]}
+            previous = name
+        schema = {"$defs": definitions, "$ref": f"#/$defs/{previous}"}
+    elif case == "unknown":
+        schema["customAssertion"] = True
+    else:
+        schema["properties"] = {"x": {"$schema": _DIALECT}}
+    with pytest.raises(ValueError):
+        register(schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["raw_size", "depth", "nodes", "number", "work", "regex_format"])
+async def test_resource_rejection_never_executes_tool_or_starves_loop(case: str) -> None:
+    import json
+
+    from assistant.core.tools.schema_policy import MAX_ARGUMENT_CHARS
+
+    schema: dict[str, JsonValue] = {"type": "object"}
+    if case == "work":
+        schema["properties"] = {"values": {"uniqueItems": True}}
+    elif case == "regex_format":
+        schema["properties"] = {"text": {"format": "regex"}}
+    registry, tool = register(schema)
+    raw = {
+        "raw_size": " " * (MAX_ARGUMENT_CHARS + 1),
+        "depth": '{"x":' + "[" * 33 + "0" + "]" * 33 + "}",
+        "nodes": json.dumps({"x": [[0] * 256 for _ in range(17)]}),
+        "number": '{"x":' + "1" * 129 + "}",
+        "work": json.dumps({"values": list(range(256))}),
+        "regex_format": json.dumps({"text": "^(a+)+$"}),
+    }[case]
+    dispatcher = ToolDispatcher(registry, AgentConfig("model", allowed_tool_names=("echo",)))
+    tick = asyncio.Event()
+    asyncio.get_running_loop().call_soon(tick.set)
+    result = await dispatcher.dispatch(
+        ToolCall("call", "echo", raw),
+        AgentRequest("task", "alice", "conversation", "hello"),
+        deadline=asyncio.get_running_loop().time() + 1,
+    )
+    assert tick.is_set()  # Dispatcher cooperates even on immediate admission failures.
+    assert result.error and result.error.code == "invalid_arguments"
+    assert not tool.calls
+
+
+def test_profile_keeps_flat_regex_and_array_composition_semantics() -> None:
+    registry, _ = register(
+        {
+            "properties": {
+                "revision": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,256}$"},
+                "items": {
+                    "type": "array",
+                    "contains": {"type": "integer"},
+                    "minContains": 1,
+                    "maxContains": 2,
+                },
+            }
+        }
+    )
+    assert registry.validate_arguments("echo", {"revision": "r_01", "items": [1, "x"]})
+    assert not registry.validate_arguments("echo", {"revision": "bad/path", "items": [1]})
+    assert not registry.validate_arguments("echo", {"revision": "r0", "items": [1, 2, 3]})
+
+
+@pytest.mark.asyncio
+async def test_expired_operation_budget_after_validation_never_starts_tool() -> None:
+    registry, tool = register({"type": "object"})
+    dispatcher = ToolDispatcher(
+        registry, AgentConfig("model", allowed_tool_names=("echo",), tool_timeout_s=1e-9)
+    )
+    result = await dispatcher.dispatch(
+        ToolCall("call", "echo", "{}"),
+        AgentRequest("task", "alice", "conversation", "hello"),
+        deadline=asyncio.get_running_loop().time() + 1,
+    )
+    assert result.error and result.error.code == "tool_timeout"
+    assert not tool.calls
+
+
+@pytest.mark.asyncio
+async def test_validation_batch_keeps_event_loop_responsive() -> None:
+    import json
+
+    registry, tool = register({"properties": {"text": {"pattern": "^a+$"}}})
+    dispatcher = ToolDispatcher(registry, AgentConfig("model", allowed_tool_names=("echo",)))
+    ticks = 0
+    running = True
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while running:
+            ticks += 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(heartbeat())
+    try:
+        raw = json.dumps({"text": "a" * 10000 + "!"})
+        for index in range(10):
+            result = await dispatcher.dispatch(
+                ToolCall(str(index), "echo", raw),
+                AgentRequest("task", "alice", "conversation", "hello"),
+                deadline=asyncio.get_running_loop().time() + 1,
+            )
+            assert result.error and result.error.code == "invalid_arguments"
+        assert ticks >= 10
+        assert not tool.calls
+    finally:
+        running = False
+        await task
+
+
+def test_unsafe_schema_rejected_before_library_metavalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unsafe regex reached jsonschema metavalidation")
+
+    monkeypatch.setattr(
+        "assistant.core.tools.registry.Draft202012Validator.check_schema", forbidden
+    )
+    with pytest.raises(ValueError):
+        register({"properties": {"text": {"pattern": "^(a+)+$"}}})

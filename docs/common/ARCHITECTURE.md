@@ -43,6 +43,8 @@ AI-assistant/
 │   └── capabilities/         # Планируемые прикладные инструменты
 ├── docs/
 │   ├── common/
+│   │   ├── ASSIGNMENT.md    # Требования преподавателя
+│   │   ├── INTEGRATION.md   # Сборка и передача команде
 │   │   ├── OVERVIEW.md
 │   │   ├── TECH_STACK.md
 │   │   ├── ARCHITECTURE.md
@@ -55,10 +57,12 @@ AI-assistant/
 │       ├── AGENTS_LOADER.md  # Загрузчик workspace-инструкций
 │       ├── SKILLS_LOADER.md  # Каталог и активация Agent Skills
 │       ├── SHELL_TOOLS.md   # Shell-контракты и изолированное исполнение
-│       └── MCP_CLIENT.md    # MCP tools-клиент и границы разрешений
+│       ├── MCP_CLIENT.md    # MCP tools-клиент и границы разрешений
+│       └── CONTEXT_MANAGEMENT.md # Токенный бюджет и compaction
 ├── tests/
 │   ├── core/                # Контрактные и функциональные тесты Core
 │   └── test_dev_cli.py       # Адресные тесты Development CLI
+├── README.md
 ├── AGENTS.md
 ├── pyproject.toml
 ├── uv.lock
@@ -140,3 +144,20 @@ Core-инструмент execute_shell делегирует команды Shel
 Core реализует [токенный бюджет и compaction](../core/CONTEXT_MANAGEMENT.md): подсчёт всех компонентов контекста, защищённые инструкции и текущий run, ограниченную суммаризацию через шлюз и повторное использование summary. Новые Protocol обратно совместимо расширяют LLM/history API; без AgentConfig.context сохраняется прежний режим.
 
 Harness реализует атомарный HistorySnapshot и CompactingHistoryStore: исходные сообщения только дополняются, summary хранится отдельно, CAS и идемпотентность task_id проверяются внутри транзакции. Авторизация, сериализация запуска одного диалога и итоговый статус отмены остаются его ответственностью. Production-хранилище и долговременная векторная память на этом этапе не созданы.
+
+
+## Состояние реализации и границы приёмки
+
+| Категория | Фактическое состояние |
+| --- | --- |
+| Реализованные компоненты Core | Agent Loop, native tools, JSON Schema, HTTP-клиент шлюза, файловые/shell-инструменты через исполнителей, AGENTS.md, SKILL.md, MCP tools-клиент, токенный бюджет и compaction |
+| Тестовые адаптеры | In-memory HistoryStore/CompactingHistoryStore/WorkspaceExecutor/ShellExecutor, LLM-имитации и MCP-потоки из tests; они не являются production-реализациями |
+| Development CLI | Временная история, диалог через HTTP-клиент и demo_echo; остальные подсистемы не подключены к CLI |
+| Отсутствующий production Harness | Постоянные хранилища, безопасные файловые и shell-исполнители, изолированный stdio MCP-транспорт, сборка разрешений и инфраструктурный EventSink |
+| Непроверенные реальные интеграции | Развёрнутый LLM-шлюз/модели, внешние MCP-серверы, файловые ACL/CAS, остановка процессов и совместимость ОС |
+| Намеренно неподдерживаемые возможности текущих профилей | Streaming LLM, параллельное исполнение инструментов, AGENTS.override/includes/watchers, автоматическое исполнение skill scripts, MCP Resources/Prompts/Sampling; подробности в спецификациях Core |
+
+Локальные контрактные и компонентные тесты не доказывают долговечность БД или физическую изоляцию. Гарантии транзакций, CAS, авторизации и остановки процессов должен обеспечить Harness по [CONTRACTS.md](CONTRACTS.md). Поддержка отдельных профилей стандартов не означает реализацию всех их возможностей. [Development CLI](DEVELOPMENT_CLI.md) не является полной production-сборкой.
+
+
+Публичная основа Core v0.1 стабилизирована: [INTEGRATION.md](INTEGRATION.md). Несовместимые изменения согласуются с владельцами зависимых компонентов. [ASSIGNMENT.md](ASSIGNMENT.md) содержит требования преподавателя, отдельно от решений команды.

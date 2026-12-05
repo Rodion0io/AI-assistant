@@ -342,6 +342,15 @@ class SkillsCatalog:
         return tuple(self._activated[name] for name in sorted(self._activated))
 
     async def activate(self, name: str, context: ToolContext) -> str:
+        payload = await self._prepare_activation(name, context)
+        self._publish_activation(name, payload, context)
+        return payload
+
+    def _publish_activation(self, name: str, payload: str, context: ToolContext) -> None:
+        self.binding.require_match(context)
+        self._activated[name] = payload
+
+    async def _prepare_activation(self, name: str, context: ToolContext) -> str:
         await self.discover(context)
         entry = self._entries.get(name)
         if entry is None:
@@ -372,10 +381,11 @@ class SkillsCatalog:
             )
             if len(payload) > self._max_output_chars:
                 raise SkillError("skills_limit")
-            self._activated[name] = payload
-        payload = self._activated[name]
+        else:
+            payload = self._activated[name]
         self._spend(len(payload))
         self.binding.require_match(context)
+        # Dispatcher may still reject this payload; preparation must not publish it.
         return payload
 
 
@@ -405,6 +415,15 @@ class LoadSkillTool:
         return self.catalog.instruction_directory(arguments)
 
     async def execute(self, arguments: Mapping[str, JsonValue], context: ToolContext) -> ToolResult:
+        return await self._execute(arguments, context, publish=True)
+
+    async def _execute(
+        self,
+        arguments: Mapping[str, JsonValue],
+        context: ToolContext,
+        *,
+        publish: bool,
+    ) -> ToolResult:
         self.workspace_binding.require_match(context)
         name = arguments.get("name")
         if not isinstance(name, str):
@@ -417,7 +436,11 @@ class LoadSkillTool:
                 ),
             )
         try:
-            content = await self.catalog.activate(name, context)
+            content = (
+                await self.catalog.activate(name, context)
+                if publish
+                else await self.catalog._prepare_activation(name, context)
+            )
             return ToolResult(context.tool_call_id, True, content)
         except SkillError as exc:
             return ToolResult(context.tool_call_id, False, error=exc.error)

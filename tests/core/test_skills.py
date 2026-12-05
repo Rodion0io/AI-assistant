@@ -594,3 +594,95 @@ async def test_catalog_invalidation_does_not_change_invalid_path_errors() -> Non
 @pytest.mark.parametrize("name", ["étude-1", "ⅰ-²", "a١"])
 def test_unicode_lowercase_alphanumeric_names(name: str) -> None:
     assert parse_skill(document(name), f"skills/{name}").name == name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_active", [False, True])
+async def test_failed_activation_does_not_publish_or_change_active_instructions(
+    already_active: bool,
+) -> None:
+    from assistant.core.context import tool_result_message
+
+    workspace = SkillWorkspace()
+    workspace.directories["skills"] = (
+        *workspace.directories["skills"],
+        FileEntry("second", "skills/second", FileKind.DIRECTORY),
+    )
+    rejected_body = "REJECTED_SKILL_BODY_MUST_NOT_ENTER_CONTEXT"
+    workspace.files["skills/second/SKILL.md"] = document("second", body=rejected_body)
+    catalog = SkillsCatalog(workspace, ("skills",))
+    await catalog.discover(CONTEXT)
+    if already_active:
+        assert (await LoadSkillTool(catalog).execute({"name": "demo"}, CONTEXT)).ok
+    previous = catalog.active_instructions()
+    # The reread fits exactly, but the first activation payload cannot fit.
+    catalog.max_total_chars = catalog._spent_chars + len(workspace.files["skills/second/SKILL.md"])
+    result = await LoadSkillTool(catalog).execute({"name": "second"}, CONTEXT)
+    assert not result.ok and result.error and result.error.code == "skills_limit"
+    assert catalog.active_instructions() == previous
+    context = build_context(
+        "system",
+        (),
+        (
+            Message(MessageRole.USER, "request"),
+            Message(MessageRole.ASSISTANT, tool_calls=(load(CONTEXT.tool_call_id, "second"),)),
+            tool_result_message(result),
+        ),
+        100000,
+        skill_catalog=await catalog.context(REQUEST),
+        active_skills=catalog.active_instructions(),
+    )
+    validate_history(context)
+    assert rejected_body not in str(context)
+    assert catalog.active_instructions() == previous
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_active", [False, True])
+async def test_dispatcher_rejected_activation_preserves_previous_set(already_active: bool) -> None:
+    from assistant.core.tools import ToolDispatcher
+
+    workspace = SkillWorkspace()
+    workspace.directories["skills"] = (
+        *workspace.directories["skills"],
+        FileEntry("second", "skills/second", FileKind.DIRECTORY),
+    )
+    workspace.files["skills/second/SKILL.md"] = document("second", body="REJECTED_BODY" * 50)
+    catalog = SkillsCatalog(workspace, ("skills",))
+    if already_active:
+        assert (await LoadSkillTool(catalog).execute({"name": "demo"}, CONTEXT)).ok
+    previous = catalog.active_instructions()
+    registry = ToolRegistry()
+    registry.register(LoadSkillTool(catalog))
+    result = await ToolDispatcher(
+        registry, AgentConfig("model", allowed_tool_names=("load_skill",), max_tool_output_chars=64)
+    ).dispatch(load(name="second"), REQUEST, deadline=asyncio.get_running_loop().time() + 1)
+    assert result.error and result.error.code == "tool_output_limit"
+    assert catalog.active_instructions() == previous
+    accepted = await ToolDispatcher(
+        registry, AgentConfig("model", allowed_tool_names=("load_skill",))
+    ).dispatch(load(name="second"), REQUEST, deadline=asyncio.get_running_loop().time() + 1)
+    assert accepted.ok and len(catalog.active_instructions()) == len(previous) + 1
+
+
+@pytest.mark.asyncio
+async def test_agent_never_injects_dispatcher_rejected_skill_body() -> None:
+    workspace = SkillWorkspace()
+    workspace.files["skills/demo/SKILL.md"] = document(body="REJECTED_BODY" * 50)
+    catalog = SkillsCatalog(workspace, ("skills",))
+    registry = ToolRegistry()
+    registry.register(LoadSkillTool(catalog))
+    llm = ScriptedLLMClient([calls(load()), final()])
+    store = FakeHistoryStore()
+    result = await CoreAgent(
+        config=AgentConfig("model", allowed_tool_names=("load_skill",), max_tool_output_chars=64),
+        llm_client=llm,
+        history_store=store,
+        tool_registry=registry,
+        skills_catalog=catalog,
+    ).run(REQUEST)
+    assert result.status == AgentStatus.COMPLETED
+    assert not catalog.active_instructions()
+    assert "REJECTED_BODY" not in repr(llm.requests) + repr(store.commits)
+    assert "tool_output_limit" in repr(llm.requests[-1])
+    validate_history(store.histories[(REQUEST.user_id, REQUEST.conversation_id)])

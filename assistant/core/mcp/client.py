@@ -259,6 +259,8 @@ class MCPClient:
                             )
                             self._check_transport_binding(config)
                             for remote in page.tools:
+                                await asyncio.sleep(0)
+                                self._check_transport_binding(config)
                                 if remote.name in names:
                                     raise MCPClientError("mcp_name_conflict")
                                 names.add(remote.name)
@@ -278,6 +280,8 @@ class MCPClient:
                     raise MCPClientError("mcp_name_conflict")
                 staging = ToolRegistry()
                 for tool in tools:
+                    await asyncio.sleep(0)
+                    self._check_transport_binding(tool._config)
                     staging.register(tool)
                 self._tools = tuple(tools)
             except (MCPClientError, WorkspaceAccessError):
@@ -288,6 +292,8 @@ class MCPClient:
                 raise MCPClientError("mcp_schema_unsupported") from None
             except Exception:
                 raise MCPClientError("mcp_discovery_failed") from None
+        for config in self.configs:
+            self._check_transport_binding(config)
         if any(registry.get(tool.definition.name) is not None for tool in self._tools):
             raise ValueError("MCP tool name conflicts with the target registry")
         # No awaits during publication: assembly is single-task, not a mutable loop registry.

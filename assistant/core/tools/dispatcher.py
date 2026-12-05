@@ -21,6 +21,7 @@ from ..contracts import (
 )
 from ..instructions.agents import InstructionError
 from .registry import ToolRegistry
+from .schema_policy import check_json_text, parse_integer, parse_number
 
 
 def check_active(deadline: float) -> None:
@@ -64,6 +65,8 @@ class ToolDispatcher:
         ]
         | None = None,
     ) -> ToolResult:
+        # Cooperatively yield even for repeated rejected requests.
+        await asyncio.sleep(0)
         check_active(deadline)
         self._registry.freeze()
         tool = self._registry.get(call.name)
@@ -72,11 +75,17 @@ class ToolDispatcher:
         if call.name not in self._config.allowed_tool_names:
             return failure(call.id, "tool_not_allowed", "Tool is not permitted.")
         self._registry.validate_scope(request, call.name)
+        operation_deadline = min(
+            deadline, asyncio.get_running_loop().time() + self._config.tool_timeout_s
+        )
         try:
+            check_json_text(call.arguments_json)
             raw = json.loads(
                 call.arguments_json,
                 parse_constant=_reject_constant,
                 object_pairs_hook=_unique_object,
+                parse_int=parse_integer,
+                parse_float=parse_number,
             )
             if not isinstance(raw, dict):
                 raise ValueError("tool arguments must be an object")
@@ -88,26 +97,39 @@ class ToolDispatcher:
                 call.id, "invalid_arguments", "Arguments must be an unambiguous JSON object."
             )
         if not self._registry.validate_arguments(call.name, arguments):
-            return failure(call.id, "invalid_arguments", "Arguments do not match the tool schema.")
+            return failure(
+                call.id,
+                "invalid_arguments",
+                "Arguments violate the schema or validation resource profile.",
+            )
         context = ToolContext(request.task_id, request.user_id, request.conversation_id, call.id)
         detached_arguments = deepcopy(arguments)
         check_active(deadline)
-        operation_deadline = min(
-            deadline, asyncio.get_running_loop().time() + self._config.tool_timeout_s
-        )
         try:
             async with asyncio.timeout_at(operation_deadline):
-                check_active(deadline)
+                check_active(operation_deadline)
                 if before_execute is not None:
                     deferred = await before_execute(tool, detached_arguments, context)
                     if deferred is not None:
                         return self._normalize(call.id, deferred)
-                check_active(deadline)
-                result = await tool.execute(detached_arguments, context)
+                check_active(operation_deadline)
+                # Internal built-in transaction; no new public Tool hooks/protocol.
+                from ..instructions.skills import LoadSkillTool
+
+                result = (
+                    await tool._execute(detached_arguments, context, publish=False)
+                    if isinstance(tool, LoadSkillTool)
+                    else await tool.execute(detached_arguments, context)
+                )
             check_active(deadline)
             if asyncio.get_running_loop().time() >= operation_deadline:
                 raise TimeoutError
-            return self._normalize(call.id, result)
+            accepted = self._normalize(call.id, result)
+            if isinstance(tool, LoadSkillTool) and accepted.ok:
+                name = detached_arguments.get("name")
+                assert isinstance(name, str) and accepted.content is not None
+                tool.catalog._publish_activation(name, accepted.content, context)
+            return accepted
         except (WorkspaceAccessError, InstructionError):
             raise
         except TimeoutError:

@@ -621,3 +621,67 @@ async def test_cancel_during_event_export_does_not_rewrite_committed_result() ->
         await task
     assert len(store.attempts) == 1
     assert sink.active == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compacted", [False, True])
+@pytest.mark.parametrize("failure", ["unexpected", "typed", "conflict"])
+async def test_history_error_traceback_does_not_disclose_dependency_exception(
+    compacted: bool,
+    failure: str,
+) -> None:
+    import traceback
+
+    from assistant.core import ContextConfig, ContextSummary, HistoryConflictError
+    from assistant.core.state import RunState
+    from tests.core.fakes import FakeCompactingHistoryStore
+
+    marker = "HISTORY_DIAGNOSTIC_CONTROL_SECRET"
+
+    class FailingStore(FakeCompactingHistoryStore):
+        def fail(self) -> None:
+            try:
+                raise RuntimeError(marker)
+            except RuntimeError as exc:
+                if failure == "unexpected":
+                    raise
+                error_type = HistoryConflictError if failure == "conflict" else HistoryStoreError
+                raise error_type(OperationError("history_conflict", "Safe storage error.")) from exc
+
+        async def commit_run(
+            self, request: AgentRequest, messages: Sequence[Message], result: AgentResult
+        ) -> None:
+            self.fail()
+
+        async def commit_compacted_run(
+            self,
+            request: AgentRequest,
+            messages: Sequence[Message],
+            result: AgentResult,
+            *,
+            expected_revision: str,
+            summary_update: ContextSummary | None,
+        ) -> None:
+            self.fail()
+
+    from assistant.core import LLMClient
+    from tests.core.test_context_management import BudgetLLM, text
+
+    llm: LLMClient = BudgetLLM([text()]) if compacted else ControlledLLM()
+    agent = CoreAgent(
+        config=AgentConfig("model", context=ContextConfig(2000, 100) if compacted else None),
+        llm_client=llm,
+        history_store=FailingStore(),
+    )
+    state = RunState(request(), float("inf"))
+    state.result = AgentResult("task", AgentStatus.COMPLETED, "done")
+    state.history_revision = "0"
+    with pytest.raises(HistoryStoreError) as caught:
+        await agent._save(state, 1)
+    assert marker not in str(caught.value)
+    assert marker not in "".join(traceback.format_exception(caught.value))
+    if failure == "conflict":
+        assert isinstance(caught.value, HistoryConflictError)
+    assert caught.value.error.code == (
+        "history_unavailable" if failure == "unexpected" else "history_conflict"
+    )

@@ -790,3 +790,113 @@ async def test_large_current_tool_result_is_not_compacted_or_reexecuted() -> Non
     assert len(llm.requests) == 1 and len(tool.calls) == 1
     assert store.histories[KEY][0].content == REQUEST.text
     validate_history(store.histories[KEY])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase", ["main_after_tool", "main_after_summary", "summary_after_summary"]
+)
+@pytest.mark.parametrize("failure", ["error", "timeout", "cancel", "unexpected"])
+async def test_failed_llm_attempt_invalidates_aggregate_usage(phase: str, failure: str) -> None:
+    from assistant.core import EventKind, JsonValue
+    from assistant.core.state import RunState
+
+    class CaptureAgent(CoreAgent):
+        observed: RunState | None = None
+
+        def _record(
+            self, state: RunState, kind: EventKind, payload: dict[str, JsonValue] | None = None
+        ) -> None:
+            self.observed = state
+            super()._record(state, kind, payload)
+
+    class FailingLLM(BudgetLLM):
+        second_started = asyncio.Event()
+
+        async def complete_with_budget(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolDefinition],
+            *,
+            model: str,
+            max_output_tokens: int,
+        ) -> LLMResponse:
+            if not self.requests:
+                return await super().complete_with_budget(
+                    messages, tools, model=model, max_output_tokens=max_output_tokens
+                )
+            self.second_started.set()
+            if failure == "error":
+                raise LLMError(OperationError("llm_unavailable", "Safe gateway error."))
+            if failure == "unexpected":
+                raise RuntimeError("Unexpected gateway failure")
+            await asyncio.Event().wait()
+            raise AssertionError("Unreachable")
+
+    registry = ToolRegistry()
+    registry.register(FakeTool())
+    store = FakeCompactingHistoryStore()
+    first = text("summary")
+    budget = 3000 if phase == "main_after_summary" else 2000
+    if phase == "main_after_tool":
+        first = LLMResponse(
+            Message(
+                MessageRole.ASSISTANT, tool_calls=(ToolCall("first", "echo", '{"text":"ok"}'),)
+            ),
+            FinishReason.TOOL_CALLS,
+            TokenUsage(10, 5, 15),
+        )
+        budget = 12000
+    else:
+        store.histories[KEY] = old_history()
+    llm = FailingLLM([first])
+    agent = CaptureAgent(
+        config=AgentConfig(
+            "test",
+            allowed_tool_names=("echo",),
+            llm_timeout_s=0.02 if failure == "timeout" else 1,
+            context=ContextConfig(budget, 100, summary_tokens=100, safety_tokens=0),
+        ),
+        llm_client=llm,
+        history_store=store,
+        tool_registry=registry,
+        token_counter=SizeCounter(),
+    )
+    if failure == "cancel":
+        task = asyncio.create_task(agent.run(REQUEST))
+        await asyncio.wait_for(llm.second_started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await agent.run(REQUEST)
+        assert result.status == AgentStatus.FAILED
+    assert len(llm.requests) == 1  # First reply has known usage; the second has no reply.
+    assert llm.second_started.is_set()
+    assert agent.observed is not None and agent.observed.usage is None
+
+
+@pytest.mark.asyncio
+async def test_successful_summary_and_main_usage_are_accumulated() -> None:
+    from assistant.core.state import RunState
+
+    class CaptureAgent(CoreAgent):
+        usage: TokenUsage | None = None
+
+        async def _save(self, state: RunState, timeout_s: float) -> None:
+            self.usage = state.usage
+            await super()._save(state, timeout_s)
+
+    store = FakeCompactingHistoryStore()
+    store.histories[KEY] = old_history()
+    agent = CaptureAgent(
+        config=AgentConfig(
+            "test", context=ContextConfig(3000, 100, summary_tokens=100, safety_tokens=0)
+        ),
+        llm_client=BudgetLLM([text("compact"), text()]),
+        history_store=store,
+        token_counter=SizeCounter(),
+    )
+    result = await agent.run(REQUEST)
+    assert result.status == AgentStatus.COMPLETED
+    assert agent.usage == TokenUsage(20, 10, 30)

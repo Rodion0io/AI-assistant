@@ -523,9 +523,11 @@ async def test_agent_loop_and_untrusted_descriptions_results() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sse", [False, True])
+@pytest.mark.parametrize("mixed_case", [False, True])
 async def test_streamable_http_sdk_with_mock_transport_and_credentials(
     monkeypatch: pytest.MonkeyPatch,
     sse: bool,
+    mixed_case: bool,
 ) -> None:
     server = MemoryServer()
     requests: list[httpx2.Request] = []
@@ -546,9 +548,23 @@ async def test_streamable_http_sdk_with_mock_transport_and_credentials(
             return httpx2.Response(
                 200,
                 content=("event: message\ndata: " + json.dumps(answer) + "\n\n").encode(),
-                headers={"content-type": "text/event-stream", "mcp-session-id": "session"},
+                headers={
+                    "content-type": "Text/Event-Stream; charset=utf-8"
+                    if mixed_case
+                    else "text/event-stream",
+                    "mcp-session-id": "session",
+                },
             )
-        return httpx2.Response(200, json=answer, headers={"mcp-session-id": "session"})
+        return httpx2.Response(
+            200,
+            json=answer,
+            headers={
+                "mcp-session-id": "session",
+                "content-type": "Application/JSON; charset=utf-8"
+                if mixed_case
+                else "application/json",
+            },
+        )
 
     monkeypatch.setattr(httpx2, "AsyncHTTPTransport", lambda **kwargs: httpx2.MockTransport(handle))
     config = configuration(endpoint="https://mcp.invalid/mcp", bearer_token="private-token-value")
@@ -839,3 +855,118 @@ async def test_binding_change_during_discovery_cannot_publish_metadata() -> None
         with pytest.raises(WorkspaceAccessError):
             await connection.register_tools(registry)
         assert registry.get(tool_name("one", "echo")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/json",
+        "Application/JSON",
+        "application/json; charset=utf-8",
+        "APPLICATION/JSON; Charset=UTF-8",
+    ],
+)
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_http_json_body_limit_before_accumulation(
+    content_type: str,
+    oversized: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from assistant.core.mcp.transports import _BoundedHTTPTransport
+
+    class Chunks(httpx2.AsyncByteStream):
+        def __init__(self) -> None:
+            self.consumed = 0
+            self.closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            chunks = (b'{"ok":', b"true}", b" " * 32, b"must not be read")
+            for chunk in chunks if oversized else chunks[:2]:
+                self.consumed += 1
+                yield chunk
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Chunks()
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=stream, headers={"content-type": content_type})
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", lambda **kwargs: httpx2.MockTransport(handle))
+    async with httpx2.AsyncClient(transport=_BoundedHTTPTransport(16)) as client:
+        async with client.stream("POST", "https://memory.invalid/mcp") as response:
+            if oversized:
+                with pytest.raises(ValueError, match="exceeds its limit"):
+                    await response.aread()
+                assert stream.consumed == 3  # Stop before consuming the remaining stream.
+            else:
+                assert await response.aread() == b'{"ok":true}'
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [False, True])
+async def test_mcp_rejects_unsafe_schema_before_publication(output: bool) -> None:
+    server = MemoryServer()
+    field = "outputSchema" if output else "inputSchema"
+    server.pages[None]["tools"][0][field] = {
+        "type": "object",
+        "properties": {"text": {"pattern": "^(a+)+$"}},
+    }
+    registry = ToolRegistry()
+    async with client(server) as connection:
+        with pytest.raises(MCPClientError) as caught:
+            await connection.register_tools(registry)
+        assert caught.value.error.code == "mcp_schema_unsupported"
+    assert registry.get(tool_name("one", "echo")) is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_output_validation_work_limit_has_no_retry() -> None:
+    server = MemoryServer()
+    server.pages[None]["tools"][0]["outputSchema"] = {
+        "type": "object",
+        "properties": {"values": {"uniqueItems": True}},
+    }
+    server.result["structuredContent"] = {"values": list(range(256))}
+    registry = ToolRegistry()
+    async with client(server) as connection:
+        await connection.register_tools(registry)
+        result = await invoke(registry)
+    assert result.error.code == "mcp_result_invalid"
+    assert sum(m.get("method") == "tools/call" for m in server.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_staging_validation_yields_between_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    from assistant.core.tools import registry as implementation
+
+    server = MemoryServer()
+    server.pages[None]["tools"] = [remote(f"tool{i}") for i in range(8)]
+    original = implementation._compile_schema
+    ticks = 0
+    running = True
+    observed: list[int] = []
+
+    def compile_schema(schema: Any) -> Any:
+        observed.append(ticks)
+        return original(schema)
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while running:
+            ticks += 1
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(implementation, "_compile_schema", compile_schema)
+    task = asyncio.create_task(heartbeat())
+    try:
+        async with client(server) as connection:
+            tools = await connection.register_tools(ToolRegistry())
+            assert len(tools) == 8
+        assert len(set(observed[:8])) == 8
+    finally:
+        running = False
+        await task
