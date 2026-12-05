@@ -32,14 +32,14 @@ flowchart TD
 
 ## 3. Структура репозитория
 
-Ниже показана структура проекта. Созданы публичные контракты Core, архитектурная спецификация, тесты и конфигурация Python. Реализованы Agent Loop, реестр и диспетчер Native Tool Calling, собственный HTTP-клиент шлюза; политика Draft 2020-12, локальных ссылок и format определена в [спецификации Core](../core/ARCHITECTURE.md). Production Harness и Capabilities ещё не реализованы. Для ручной проверки доступен временный [Development CLI](DEVELOPMENT_CLI.md) вне Core.
+Ниже показана структура проекта. Созданы публичные контракты Core, архитектурная спецификация, тесты и конфигурация Python. Реализованы Agent Loop, реестр и диспетчер Native Tool Calling, собственный HTTP-клиент шлюза; политика Draft 2020-12, локальных ссылок и format определена в [спецификации Core](../core/ARCHITECTURE.md). В Harness реализованы [LLM-шлюз](../harness/GATEWAY.md) и [память](../harness/MEMORY.md); интерфейсы, очередь задач, песочница и наблюдаемость Harness, а также Capabilities ещё не реализованы. Подключение интерфейсов к шлюзу и памяти — [CHANNELS.md](../harness/CHANNELS.md). Для ручной проверки доступен временный [Development CLI](DEVELOPMENT_CLI.md) вне Core.
 
 ```text
 AI-assistant/
 ├── assistant/
 │   ├── dev_cli.py            # Временный CLI, in-memory история, demo_echo
 │   ├── core/                 # Контракты, Agent Loop, HTTP-клиент, контекст и механизм инструментов
-│   ├── harness/              # Планируемая инфраструктура
+│   ├── harness/              # gateway/ (LiteLLM), memory/ (PostgreSQL + pgvector), agent.py (сборка); остальное планируется
 │   └── capabilities/         # Планируемые прикладные инструменты
 ├── docs/
 │   ├── common/
@@ -59,6 +59,11 @@ AI-assistant/
 │       ├── SHELL_TOOLS.md   # Shell-контракты и изолированное исполнение
 │       ├── MCP_CLIENT.md    # MCP tools-клиент и границы разрешений
 │       └── CONTEXT_MANAGEMENT.md # Токенный бюджет и compaction
+│   └── harness/
+│       ├── GATEWAY.md        # LLM-шлюз
+│       ├── MEMORY.md         # Краткосрочная и долговременная память
+│       ├── RUNNING.md        # Запуск и проверка шлюза и памяти
+│       └── CHANNELS.md       # Подключение интерфейсов
 ├── tests/
 │   ├── core/                # Контрактные и функциональные тесты Core
 │   └── test_dev_cli.py       # Адресные тесты Development CLI
@@ -143,7 +148,7 @@ Core-инструмент execute_shell делегирует команды Shel
 
 Core реализует [токенный бюджет и compaction](../core/CONTEXT_MANAGEMENT.md): подсчёт всех компонентов контекста, защищённые инструкции и текущий run, ограниченную суммаризацию через шлюз и повторное использование summary. Новые Protocol обратно совместимо расширяют LLM/history API; без AgentConfig.context сохраняется прежний режим.
 
-Harness реализует атомарный HistorySnapshot и CompactingHistoryStore: исходные сообщения только дополняются, summary хранится отдельно, CAS и идемпотентность task_id проверяются внутри транзакции. Авторизация, сериализация запуска одного диалога и итоговый статус отмены остаются его ответственностью. Production-хранилище и долговременная векторная память на этом этапе не созданы.
+Harness реализует атомарный HistorySnapshot и CompactingHistoryStore: исходные сообщения только дополняются, summary хранится отдельно, CAS и идемпотентность task_id проверяются внутри транзакции. Авторизация, сериализация запуска одного диалога и итоговый статус отмены остаются его ответственностью. Production-хранилище истории (PostgresHistoryStore) и долговременная память с гибридным поиском реализованы в Harness: см. [MEMORY.md](../harness/MEMORY.md); шлюз — [GATEWAY.md](../harness/GATEWAY.md).
 
 
 ## Состояние реализации и границы приёмки

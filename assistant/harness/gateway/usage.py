@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from math import isfinite
 from typing import cast
 
@@ -119,8 +120,9 @@ class SpendLog:
                 item.get("request_id"),
                 "request_id",
             ),
+            # Prefer the gateway alias (model_group) over the provider model name.
             model=_optional_text(
-                item.get("model"),
+                item.get("model_group") or item.get("model"),
                 "model",
             ),
             start_time=_optional_text(
@@ -153,7 +155,8 @@ class SpendLog:
                 "user_api_key_alias",
             ),
             status=_optional_text(
-                item.get("status"),
+                item.get("status")
+                or (metadata.get("status") if isinstance(metadata, dict) else None),
                 "status",
             ),
         )
@@ -214,15 +217,10 @@ class SpendLogsClient:
         if self._http.is_closed:
             raise SpendLogsError("Spend logs client is closed.")
 
+        # LiteLLM accepts only naive 'YYYY-MM-DD HH:MM:SS' (UTC); offsets are rejected.
         params = {
-            "start_date": query.start_date.isoformat(
-                sep=" ",
-                timespec="seconds",
-            ),
-            "end_date": query.end_date.isoformat(
-                sep=" ",
-                timespec="seconds",
-            ),
+            "start_date": query.start_date.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date": query.end_date.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
             "page": str(query.page),
             "page_size": str(query.page_size),
         }
@@ -280,3 +278,82 @@ class SpendLogsClient:
             page=query.page,
             page_size=query.page_size,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SpendTotals:
+    requests: int
+    failed_requests: int
+    spend_usd: float
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class SpendReport:
+    """Aggregated gateway accounting for a period (the data of a spend dashboard)."""
+
+    total: SpendTotals
+    by_model: dict[str, SpendTotals]
+    by_user: dict[str, SpendTotals]
+    by_key_alias: dict[str, SpendTotals]
+
+
+def _totals(records: Sequence[SpendLog]) -> SpendTotals:
+    return SpendTotals(
+        requests=len(records),
+        failed_requests=sum(
+            1 for r in records if r.status is not None and r.status.lower() != "success"
+        ),
+        spend_usd=round(sum(r.spend_usd for r in records), 8),
+        input_tokens=sum(r.input_tokens or 0 for r in records),
+        output_tokens=sum(r.output_tokens or 0 for r in records),
+        total_tokens=sum(
+            r.total_tokens
+            if r.total_tokens is not None
+            else (r.input_tokens or 0) + (r.output_tokens or 0)
+            for r in records
+        ),
+    )
+
+
+def _group(
+    records: Sequence[SpendLog], key: Callable[[SpendLog], str | None]
+) -> dict[str, SpendTotals]:
+    groups: dict[str, list[SpendLog]] = {}
+    for record in records:
+        groups.setdefault(key(record) or "(unknown)", []).append(record)
+    return {name: _totals(items) for name, items in sorted(groups.items())}
+
+
+def summarize_spend(records: Sequence[SpendLog]) -> SpendReport:
+    return SpendReport(
+        total=_totals(records),
+        by_model=_group(records, lambda r: r.model),
+        by_user=_group(records, lambda r: r.user_id),
+        by_key_alias=_group(records, lambda r: r.api_key_alias),
+    )
+
+
+async def fetch_all_logs(
+    client: SpendLogsClient,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    page_size: int = 500,
+    max_pages: int = 100,
+) -> tuple[SpendLog, ...]:
+    """Read every page of the period, bounded by ``max_pages``."""
+
+    records: list[SpendLog] = []
+    for page in range(1, max_pages + 1):
+        result = await client.list_logs(
+            SpendLogQuery(start_date, end_date, page=page, page_size=page_size)
+        )
+        records.extend(result.records)
+        if len(result.records) < page_size or (
+            result.total is not None and len(records) >= result.total
+        ):
+            break
+    return tuple(records)

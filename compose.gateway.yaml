@@ -48,5 +48,26 @@ services:
       retries: 15
       start_period: 30s
 
+  # Память ассистента: история диалогов + долговременная память (pgvector).
+  # Отдельная БД от LiteLLM: у шлюза и памяти разные владельцы и жизненные циклы.
+  memory-db:
+    image: pgvector/pgvector:0.8.1-pg16
+    container_name: assistant-memory-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: assistant
+      POSTGRES_USER: assistant
+      POSTGRES_PASSWORD: ${MEMORY_DB_PASSWORD:?MEMORY_DB_PASSWORD is required}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - memory_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assistant -d assistant"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   litellm_postgres_data:
+  memory_postgres_data:

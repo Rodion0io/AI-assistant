@@ -7,6 +7,7 @@ import httpx
 from assistant.core.llm import ChatCompletionsClient
 
 from .config import GatewayConfig
+from .metered import MeteredLLMClient, UsageLedger
 
 
 def create_llm_client(
@@ -28,4 +29,18 @@ def create_llm_client(
         max_response_bytes=config.max_response_bytes,
         output_limit_field=config.output_limit_field,
         transport=transport,
+    )
+
+
+def create_metered_llm_client(
+    config: GatewayConfig,
+    *,
+    ledger: UsageLedger | None = None,
+    labels: dict[str, str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> MeteredLLMClient:
+    """Gateway client with per-call JSON logging and token accounting."""
+
+    return MeteredLLMClient(
+        create_llm_client(config, transport=transport), ledger=ledger, labels=labels
     )
