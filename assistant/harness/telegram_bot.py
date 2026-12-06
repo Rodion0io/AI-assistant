@@ -8,8 +8,12 @@ import os
 import re
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from datetime import datetime
+from secrets import token_hex
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
@@ -19,10 +23,16 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramUnauthorizedError,
 )
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import InputRichMessage, LinkPreviewOptions, Message
 from aiogram.utils.token import TokenValidationError, validate_token
 
+from assistant.capabilities.google_calendar import (
+    CalendarEventDraft,
+    calendar_event_preview,
+    open_calendar,
+)
+from assistant.capabilities.google_calendar_auth import GoogleCalendarError
 from assistant.core import (
     AgentRequest,
     AgentResult,
@@ -43,6 +53,7 @@ _TELEGRAM_TEXT_LIMIT = 4096
 _TELEGRAM_RICH_TEXT_LIMIT = 32_768
 _MARKDOWN = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|[-+*][ \t]+|[0-9]+[.)][ \t]+|[>|])|[*_`~]|\]\(")
 _HTML_OR_MEDIA = re.compile(r"!\[|<(?:/?[a-zA-Z][\w:-]*(?=[\s/>])|[!?])")
+_TelegramReply = AgentResult | CalendarEventDraft
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +61,7 @@ class TelegramConfig:
     token: str = field(repr=False)
     owner_id: int
     user_id: str
+    time_zone: str = "Asia/Tomsk"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> TelegramConfig:
@@ -67,7 +79,12 @@ class TelegramConfig:
         user_id = env.get("ASSISTANT_USER_ID", "").strip()
         if not user_id:
             raise ValueError("Укажите внутренний ID владельца в ASSISTANT_USER_ID.")
-        return cls(token=token, owner_id=owner_id, user_id=user_id)
+        time_zone = env.get("ASSISTANT_TIME_ZONE", "").strip() or "Asia/Tomsk"
+        try:
+            ZoneInfo(time_zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("Укажите часовой пояс IANA в ASSISTANT_TIME_ZONE.") from None
+        return cls(token=token, owner_id=owner_id, user_id=user_id, time_zone=time_zone)
 
 
 def _text_chunks(text: str) -> Iterator[str]:
@@ -83,7 +100,7 @@ def _text_chunks(text: str) -> Iterator[str]:
         yield text[start:]
 
 
-async def _answer(message: Message, text: str, *, markdown: bool = False) -> None:
+async def _answer(message: Message, text: str, *, markdown: bool = False) -> bool:
     with span("telegram.send") as outgoing:
         try:
             # Telegram can interpret HTML and fetch embedded media in rich messages.
@@ -97,7 +114,7 @@ async def _answer(message: Message, text: str, *, markdown: bool = False) -> Non
                     await message.answer_rich(
                         InputRichMessage(markdown=text, skip_entity_detection=True)
                     )
-                    return
+                    return True
                 except (TelegramBadRequest, TelegramNotFound):
                     outgoing.add_event("telegram.markdown_fallback")
 
@@ -111,18 +128,23 @@ async def _answer(message: Message, text: str, *, markdown: bool = False) -> Non
         except TelegramAPIError:
             mark_error(outgoing, "telegram_send_failed")
             logger.warning("Telegram не принял исходящее сообщение.")
+            return False
+    return True
 
 
 def build_dispatcher(
     config: TelegramConfig,
-    ask: Callable[[AgentRequest], Awaitable[AgentResult]],
+    ask: Callable[[AgentRequest], Awaitable[_TelegramReply]],
     count_messages: Callable[[str, str], Awaitable[int]],
+    *,
+    publish_calendar: Callable[[CalendarEventDraft], Awaitable[str]] | None = None,
 ) -> Dispatcher:
     dispatcher = Dispatcher(disable_fsm=True)
     dispatcher.message.filter(
         F.chat.type == ChatType.PRIVATE, F.from_user.id == config.owner_id, ~F.from_user.is_bot
     )
     conversation_id = f"telegram:{config.owner_id}"
+    pending_calendar: tuple[str, CalendarEventDraft] | None = None
 
     @dispatcher.message(CommandStart())
     async def start(message: Message) -> None:
@@ -142,8 +164,42 @@ def build_dispatcher(
                 return
             await _answer(message, f"Сообщений в истории: {count}.")
 
+    @dispatcher.message(Command("calendar_confirm"))
+    async def confirm_calendar(message: Message, command: CommandObject) -> None:
+        nonlocal pending_calendar
+        if publish_calendar is None:
+            await _answer(message, "Сначала подключите Google Календарь на компьютере с ботом.")
+            return
+        if pending_calendar is None or (command.args or "").strip() != pending_calendar[0]:
+            await _answer(message, "Используйте код из актуального предпросмотра события.")
+            return
+        _, draft = pending_calendar
+        pending_calendar = None
+        try:
+            async with asyncio.timeout(15):
+                url = await publish_calendar(draft)
+        except GoogleCalendarError as exc:
+            await _answer(message, str(exc))
+            return
+        except TimeoutError:
+            await _answer(
+                message, "Google не подтвердил запись. Проверьте календарь перед повтором."
+            )
+            return
+        await _answer(message, f"Событие добавлено\n{url}")
+
+    @dispatcher.message(Command("calendar_cancel"))
+    async def cancel_calendar(message: Message) -> None:
+        nonlocal pending_calendar
+        if pending_calendar is None:
+            await _answer(message, "Нет черновика события для отмены.")
+            return
+        pending_calendar = None
+        await _answer(message, "Добавление события отменено.")
+
     @dispatcher.message()
     async def chat(message: Message) -> None:
+        nonlocal pending_calendar
         if message.text is None or not message.text.strip():
             await _answer(message, "Отправьте текстовое сообщение.")
             return
@@ -155,7 +211,6 @@ def build_dispatcher(
                 except HistoryConflictError as exc:
                     if exc.error.code != "revision_conflict":
                         raise
-                    # The stale transaction rolled back and Telegram's agent has no write tools.
                     incoming.add_event("history.retry", {"error.type": exc.error.code})
                     result = await ask(request)
             except HistoryStoreError as exc:
@@ -172,7 +227,12 @@ def build_dispatcher(
                 logger.warning("Сбой запуска Telegram-запроса %s.", request.task_id)
                 await _answer(message, "Ассистент временно недоступен.")
                 return
-            if result.status == AgentStatus.COMPLETED:
+            if isinstance(result, CalendarEventDraft):
+                pending_calendar = None
+                code = token_hex(4)
+                if await _answer(message, calendar_event_preview(result, code)):
+                    pending_calendar = (code, result)
+            elif result.status == AgentStatus.COMPLETED:
                 await _answer(
                     message,
                     (result.text or "").strip() or "Ассистент вернул пустой ответ.",
@@ -194,21 +254,47 @@ def build_dispatcher(
 async def _serve(
     config: TelegramConfig, gateway: GatewayConfig, memory: MemoryDatabaseConfig
 ) -> int:
-    async with Bot(config.token) as bot:
+    async with AsyncExitStack() as stack:
+        bot = await stack.enter_async_context(Bot(config.token))
         if (await bot.get_webhook_info()).url:
             print("У бота активен webhook. Для запуска нужен бот без webhook.", file=sys.stderr)
             return 2
+        try:
+            calendar = await stack.enter_async_context(open_calendar())
+        except GoogleCalendarError as exc:
+            logger.warning("Учётные данные Google Календаря недоступны (%s).", exc.code)
+            calendar = None
+        time_zone = ZoneInfo(config.time_zone)
+
         database = MemoryDatabase(memory)
         try:
             await database.open()
             history = PostgresHistoryStore(database)
             context = ContextConfig(context_window_tokens=32_768, response_tokens=1_024)
 
-            async def ask(request: AgentRequest) -> AgentResult:
-                return await run_agent(request, history, gateway_config=gateway, context=context)
+            async def ask(request: AgentRequest) -> _TelegramReply:
+                drafts: list[CalendarEventDraft] = []
+                result = await run_agent(
+                    request,
+                    history,
+                    gateway_config=gateway,
+                    context=context,
+                    calendar=calendar,
+                    stage_calendar_draft=drafts.append if calendar is not None else None,
+                    calendar_now=datetime.now(time_zone) if calendar is not None else None,
+                )
+                if drafts and result.status == AgentStatus.COMPLETED:
+                    return drafts[-1]
+                return result
 
             print("Telegram-бот запущен. Для остановки нажмите Ctrl+C.", flush=True)
-            await build_dispatcher(config, ask, history.count_messages).start_polling(
+            dispatcher = build_dispatcher(
+                config,
+                ask,
+                history.count_messages,
+                publish_calendar=calendar.publish if calendar is not None else None,
+            )
+            await dispatcher.start_polling(
                 bot,
                 allowed_updates=["message"],
                 handle_as_tasks=False,  # Serialize turns before committing the next one.

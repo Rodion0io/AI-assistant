@@ -5,6 +5,7 @@ description = "Personal assistant: public Core contracts"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "aiogram==3.34.0",
+    "apscheduler==3.11.3",
     "httpx==0.29.0",
     "jsonschema==4.26.0",
     "mcp==2.3.0",

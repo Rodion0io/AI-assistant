@@ -78,6 +78,22 @@ class DevelopmentHistoryStore:
     async def load_history(self, user_id: str, conversation_id: str) -> Sequence[Message]:
         return deepcopy(self._histories.get((user_id, conversation_id), ()))
 
+    def tool_results_for(self, request: AgentRequest, tool_name: str) -> tuple[str, ...]:
+        commit = self._commits.get(request.task_id)
+        if commit is None or commit[0] != request:
+            return ()
+        messages = commit[1]
+        call_ids = {
+            call.id for message in messages for call in message.tool_calls if call.name == tool_name
+        }
+        return tuple(
+            message.content
+            for message in messages
+            if message.role == MessageRole.TOOL
+            and message.tool_call_id in call_ids
+            and message.content is not None
+        )
+
     async def commit_run(
         self,
         request: AgentRequest,
@@ -241,11 +257,16 @@ async def run_session(
     read_line: Callable[[str], Awaitable[str]],
     write: Callable[[str], None],
     write_error: Callable[[str], None],
+    owner: str | None = None,
+    banner: tuple[str, ...] = (
+        "Development CLI. История временная. /exit — завершить; Ctrl+C — прервать и выйти.",
+        "Для проверки Native Tool Calling попросите вызвать demo_echo с текстом.",
+    ),
 ) -> int:
     """Sequential session; Ctrl+C cancels the caller and exits, not an automatic retry."""
-    user_id, conversation_id = uuid4().hex, uuid4().hex
-    write("Development CLI. История временная. /exit — завершить; Ctrl+C — прервать и выйти.")
-    write("Для проверки Native Tool Calling попросите вызвать demo_echo с текстом.")
+    user_id, conversation_id = owner or uuid4().hex, uuid4().hex
+    for line in banner:
+        write(line)
     while True:
         try:
             line = await read_line("Вы> ")
@@ -292,6 +313,21 @@ async def run_session(
 
 def _stderr(message: str) -> None:
     print(message, file=sys.stderr)
+
+
+async def run_console(agent: Agent, *, owner: str, banner: tuple[str, ...]) -> int:
+    terminal = _TerminalInput(sys.stdin, sys.stdout)
+    try:
+        return await run_session(
+            agent,
+            read_line=terminal.read,
+            write=print,
+            write_error=_stderr,
+            owner=owner,
+            banner=banner,
+        )
+    finally:
+        terminal.close()
 
 
 async def async_main(
