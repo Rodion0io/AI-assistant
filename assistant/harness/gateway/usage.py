@@ -51,6 +51,7 @@ class SpendLogQuery:
     end_date: datetime
     page: int = 1
     page_size: int = 100
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -224,6 +225,9 @@ class SpendLogsClient:
             "page": str(query.page),
             "page_size": str(query.page_size),
         }
+        if query.request_id is not None:
+            # The pinned LiteLLM version matches both request_id and litellm_call_id.
+            params["search"] = query.request_id
 
         try:
             async with asyncio.timeout(self._config.timeout_s):

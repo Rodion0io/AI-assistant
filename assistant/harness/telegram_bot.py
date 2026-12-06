@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -12,19 +13,36 @@ from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNotFound,
+    TelegramUnauthorizedError,
+)
 from aiogram.filters import Command, CommandStart
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.types import InputRichMessage, LinkPreviewOptions, Message
 from aiogram.utils.token import TokenValidationError, validate_token
 
-from assistant.core import AgentRequest, AgentResult, AgentStatus, ContextConfig, HistoryStoreError
+from assistant.core import (
+    AgentRequest,
+    AgentResult,
+    AgentStatus,
+    ContextConfig,
+    HistoryConflictError,
+    HistoryStoreError,
+)
 
 from .agent import run_agent
 from .gateway import GatewayConfig, configure_json_logging
 from .memory import MemoryDatabase, MemoryDatabaseConfig, PostgresHistoryStore
+from .observability import LOGGER_NAME as TELEMETRY_LOGGER_NAME
+from .observability import TracingConfigError, export_to_phoenix, mark_error, span
 
 logger = logging.getLogger(__name__)
 _TELEGRAM_TEXT_LIMIT = 4096
+_TELEGRAM_RICH_TEXT_LIMIT = 32_768
+_MARKDOWN = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|[-+*][ \t]+|[0-9]+[.)][ \t]+|[>|])|[*_`~]|\]\(")
+_HTML_OR_MEDIA = re.compile(r"!\[|<(?:/?[a-zA-Z][\w:-]*(?=[\s/>])|[!?])")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,17 +83,34 @@ def _text_chunks(text: str) -> Iterator[str]:
         yield text[start:]
 
 
-async def _answer(message: Message, text: str) -> None:
-    try:
-        for chunk in _text_chunks(text):
-            if chunk.strip():
-                await message.answer(
-                    chunk,
-                    parse_mode=None,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
-    except TelegramAPIError:
-        logger.warning("Telegram не принял исходящее сообщение.")
+async def _answer(message: Message, text: str, *, markdown: bool = False) -> None:
+    with span("telegram.send") as outgoing:
+        try:
+            # Telegram can interpret HTML and fetch embedded media in rich messages.
+            if (
+                markdown
+                and len(text.encode("utf-8")) <= _TELEGRAM_RICH_TEXT_LIMIT
+                and _MARKDOWN.search(text)
+                and not _HTML_OR_MEDIA.search(text)
+            ):
+                try:
+                    await message.answer_rich(
+                        InputRichMessage(markdown=text, skip_entity_detection=True)
+                    )
+                    return
+                except (TelegramBadRequest, TelegramNotFound):
+                    outgoing.add_event("telegram.markdown_fallback")
+
+            for chunk in _text_chunks(text):
+                if chunk.strip():
+                    await message.answer(
+                        chunk,
+                        parse_mode=None,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+        except TelegramAPIError:
+            mark_error(outgoing, "telegram_send_failed")
+            logger.warning("Telegram не принял исходящее сообщение.")
 
 
 def build_dispatcher(
@@ -97,13 +132,15 @@ def build_dispatcher(
 
     @dispatcher.message(Command("history"))
     async def show_history(message: Message) -> None:
-        try:
-            async with asyncio.timeout(10):
-                count = await count_messages(config.user_id, conversation_id)
-        except (HistoryStoreError, TimeoutError):
-            await _answer(message, "Не удалось получить число сообщений в истории.")
-            return
-        await _answer(message, f"Сообщений в истории: {count}.")
+        with span("telegram.history") as command:
+            try:
+                async with asyncio.timeout(10):
+                    count = await count_messages(config.user_id, conversation_id)
+            except (HistoryStoreError, TimeoutError):
+                mark_error(command, "history_count_failed")
+                await _answer(message, "Не удалось получить число сообщений в истории.")
+                return
+            await _answer(message, f"Сообщений в истории: {count}.")
 
     @dispatcher.message()
     async def chat(message: Message) -> None:
@@ -111,21 +148,45 @@ def build_dispatcher(
             await _answer(message, "Отправьте текстовое сообщение.")
             return
         request = AgentRequest(uuid4().hex, config.user_id, conversation_id, message.text)
-        try:
-            result = await ask(request)
-        except HistoryStoreError:
-            await _answer(message, "Не удалось сохранить ответ в истории диалога.")
-            return
-        except Exception:
-            logger.warning("Сбой запуска Telegram-запроса %s.", request.task_id)
-            await _answer(message, "Ассистент временно недоступен.")
-            return
-        if result.status == AgentStatus.COMPLETED:
-            await _answer(message, (result.text or "").strip() or "Ассистент вернул пустой ответ.")
-        elif result.error is not None and result.error.code == "budget_exceeded":
-            await _answer(message, "Исчерпан бюджет ключа LLM-шлюза.")
-        else:
-            await _answer(message, "Не удалось получить ответ от ассистента.")
+        with span("telegram.message", {"task_id": request.task_id}) as incoming:
+            try:
+                try:
+                    result = await ask(request)
+                except HistoryConflictError as exc:
+                    if exc.error.code != "revision_conflict":
+                        raise
+                    # The stale transaction rolled back and Telegram's agent has no write tools.
+                    incoming.add_event("history.retry", {"error.type": exc.error.code})
+                    result = await ask(request)
+            except HistoryStoreError as exc:
+                mark_error(incoming, exc.error.code)
+                await _answer(
+                    message,
+                    "История снова изменилась во время ответа. Отправьте сообщение ещё раз."
+                    if exc.error.code == "revision_conflict"
+                    else "Не удалось сохранить ответ в истории диалога.",
+                )
+                return
+            except Exception:
+                mark_error(incoming, "agent_run_failed")
+                logger.warning("Сбой запуска Telegram-запроса %s.", request.task_id)
+                await _answer(message, "Ассистент временно недоступен.")
+                return
+            if result.status == AgentStatus.COMPLETED:
+                await _answer(
+                    message,
+                    (result.text or "").strip() or "Ассистент вернул пустой ответ.",
+                    markdown=True,
+                )
+            else:
+                code = result.error.code if result.error else "agent_failed"
+                mark_error(incoming, code)
+                await _answer(
+                    message,
+                    "Исчерпан бюджет ключа LLM-шлюза."
+                    if code == "budget_exceeded"
+                    else "Не удалось получить ответ от ассистента.",
+                )
 
     return dispatcher
 
@@ -162,6 +223,7 @@ def main() -> int:
     # The Bot API puts the token in URLs. Keep library request exceptions out of the logs.
     logging.getLogger("aiogram").setLevel(logging.CRITICAL)
     configure_json_logging()
+    configure_json_logging(logger_name=TELEMETRY_LOGGER_NAME)
     try:
         config = TelegramConfig.from_env(os.environ)
         gateway = GatewayConfig.from_env()
@@ -172,7 +234,11 @@ def main() -> int:
     try:
         # Psycopg's async connections need a selector loop on Windows.
         loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
-        return asyncio.run(_serve(config, gateway, memory), loop_factory=loop_factory)
+        with export_to_phoenix(os.environ.get("ASSISTANT_OTLP_ENDPOINT", "").strip()):
+            return asyncio.run(_serve(config, gateway, memory), loop_factory=loop_factory)
+    except TracingConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 130
     except TelegramUnauthorizedError:

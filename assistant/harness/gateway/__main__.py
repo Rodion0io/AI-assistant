@@ -25,7 +25,14 @@ from datetime import UTC, datetime, timedelta
 
 from .admin import BudgetStatus, GatewayAdminClient, GatewayAdminError, KeySpec
 from .config import GatewayAdminConfig
-from .usage import SpendLogsClient, SpendLogsError, SpendTotals, fetch_all_logs, summarize_spend
+from .usage import (
+    SpendLogQuery,
+    SpendLogsClient,
+    SpendLogsError,
+    SpendTotals,
+    fetch_all_logs,
+    summarize_spend,
+)
 
 
 def _budget_line(status: BudgetStatus) -> str:
@@ -90,6 +97,7 @@ def _parser() -> argparse.ArgumentParser:
     spend = sub.add_parser("spend", help="Spend and token report from gateway logs")
     spend.add_argument("--days", type=float, default=7)
     spend.add_argument("--json", action="store_true")
+    spend.add_argument("--request-id", help="Find a spend row by LiteLLM request or call ID")
     return parser
 
 
@@ -107,8 +115,18 @@ def _key_from_env(name: str) -> str:
 async def _run(args: argparse.Namespace, config: GatewayAdminConfig) -> int:
     if args.command == "spend":
         end = datetime.now(UTC)
+        start = end - timedelta(days=args.days)
         async with SpendLogsClient(config) as logs:
-            records = await fetch_all_logs(logs, end - timedelta(days=args.days), end)
+            if args.request_id:
+                page = await logs.list_logs(SpendLogQuery(start, end, request_id=args.request_id))
+                if not page.records:
+                    print("Spend row not found yet. Check the ID and time range.", file=sys.stderr)
+                    return 1
+                print(
+                    json.dumps([asdict(row) for row in page.records], ensure_ascii=False, indent=2)
+                )
+                return 0
+            records = await fetch_all_logs(logs, start, end)
         report = summarize_spend(records)
         if args.json:
             print(json.dumps(asdict(report), ensure_ascii=False, indent=2))

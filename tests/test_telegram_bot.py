@@ -6,10 +6,18 @@ from uuid import UUID
 
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.methods import SendMessage
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage, SendRichMessage
 from aiogram.types import Update
 
-from assistant.core import AgentRequest, AgentResult, AgentStatus, HistoryStoreError, OperationError
+from assistant.core import (
+    AgentRequest,
+    AgentResult,
+    AgentStatus,
+    HistoryConflictError,
+    HistoryStoreError,
+    OperationError,
+)
 from assistant.harness import telegram_bot
 from assistant.harness.gateway import GatewayConfig
 from assistant.harness.memory import MemoryDatabaseConfig
@@ -120,10 +128,57 @@ async def test_dialog_uses_stable_identity_and_sends_plain_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["markdown", "rejected", "media", "html"])
+async def test_dialog_sends_markdown_or_keeps_the_complete_plain_reply(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    answer = "## Заголовок\n\n**Жирный**, _курсив_ и `код`.\n\n```python\n" + "👍" * 2200 + "\n```"
+    if mode == "media":
+        answer += "\n\n![](https://example.test/photo.png)"
+    if mode == "html":
+        answer += '\n\n<img src="https://example.test/photo.png">'
+
+    rich: list[SendRichMessage] = []
+    plain: list[SendMessage] = []
+
+    async def send(_bot: Bot, method: SendMessage | SendRichMessage) -> None:
+        if isinstance(method, SendRichMessage):
+            rich.append(method)
+            if mode == "rejected":
+                raise TelegramBadRequest(method, "can't parse rich text")
+        else:
+            plain.append(method)
+
+    async def ask(request: AgentRequest) -> AgentResult:
+        return AgentResult(request.task_id, AgentStatus.COMPLETED, answer)
+
+    monkeypatch.setattr(Bot, "__call__", send)
+    config = TelegramConfig(TOKEN, OWNER, "internal-owner")
+    async with Bot(TOKEN) as bot:
+        await build_dispatcher(config, ask, unexpected_count).feed_update(bot, update(1, "Привет"))
+
+    if mode in ("markdown", "rejected"):
+        assert len(rich) == 1
+        assert rich[0].chat_id == OWNER
+        assert rich[0].rich_message.markdown == answer
+        assert rich[0].rich_message.skip_entity_detection
+    else:
+        assert rich == []
+    if mode == "markdown":
+        assert plain == []
+    else:
+        assert len(plain) > 1
+        assert "".join(reply.text for reply in plain) == answer
+        assert all(len(reply.text.encode("utf-16-le")) // 2 <= 4096 for reply in plain)
+        assert all(reply.parse_mode is None for reply in plain)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "feedback"),
     [
         ("history_timeout", "Не удалось сохранить ответ"),
+        ("history_conflict", "Не удалось сохранить ответ"),
         ("budget_exceeded", "Исчерпан бюджет"),
     ],
 )
@@ -138,6 +193,8 @@ async def test_failed_turn_is_not_replayed(
         error = OperationError(failure, "private dependency detail")
         if failure == "history_timeout":
             raise HistoryStoreError(error)
+        if failure == "history_conflict":
+            raise HistoryConflictError(error)
         return AgentResult(request.task_id, AgentStatus.FAILED, error=error)
 
     dispatcher: Dispatcher = build_dispatcher(
@@ -149,6 +206,34 @@ async def test_failed_turn_is_not_replayed(
     assert len(replies) == 1
     assert feedback in replies[0].text
     assert "private dependency detail" not in replies[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicts", [1, 2])
+async def test_bot_retries_a_stale_history_revision_once(
+    replies: list[SendMessage], conflicts: int
+) -> None:
+    requests: list[AgentRequest] = []
+
+    async def ask(request: AgentRequest) -> AgentResult:
+        requests.append(request)
+        if len(requests) <= conflicts:
+            raise HistoryConflictError(OperationError("revision_conflict", "private detail"))
+        return AgentResult(request.task_id, AgentStatus.COMPLETED, "Ответ с учётом свежей истории")
+
+    dispatcher = build_dispatcher(TelegramConfig(TOKEN, OWNER, "owner"), ask, unexpected_count)
+    async with Bot(TOKEN) as bot:
+        await dispatcher.feed_update(bot, update(1, "Привет"))
+
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    assert len(replies) == 1
+    expected = (
+        "Ответ с учётом свежей истории"
+        if conflicts == 1
+        else "История снова изменилась во время ответа. Отправьте сообщение ещё раз."
+    )
+    assert replies[0].text == expected
 
 
 @pytest.mark.asyncio

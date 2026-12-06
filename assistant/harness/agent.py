@@ -17,6 +17,7 @@ from assistant.core import (
     AgentConfig,
     AgentRequest,
     AgentResult,
+    AgentStatus,
     ContextConfig,
     HistoryStore,
 )
@@ -25,6 +26,7 @@ from assistant.core.tools import ToolRegistry
 
 from .gateway import GatewayConfig, UsageLedger, create_metered_llm_client
 from .memory import MEMORY_TOOL_NAMES, LongTermMemory, memory_tools
+from .observability import TraceEventSink, mark_error, span
 
 DEFAULT_INSTRUCTIONS = "Ты персональный ИИ-ассистент."
 
@@ -71,23 +73,28 @@ async def run_agent(
             registry.register(tool)
         allowed = MEMORY_TOOL_NAMES
 
-    agent_config = AgentConfig(
-        model=gateway_config.model,
-        instructions=await build_instructions(request, instructions, long_term),
-        llm_timeout_s=gateway_config.timeout_s,
-        allowed_tool_names=allowed,
-        context=context,
-    )
-
-    async with create_metered_llm_client(
-        gateway_config,
-        ledger=ledger,
-        labels={"task_id": request.task_id, "conversation_id": request.conversation_id},
-    ) as llm_client:
-        agent = CoreAgent(
-            config=agent_config,
-            llm_client=llm_client,
-            history_store=history_store,
-            tool_registry=registry,
+    labels = {"task_id": request.task_id}
+    with span("agent.run", {**labels, "openinference.span.kind": "AGENT"}) as run_span:
+        agent_config = AgentConfig(
+            model=gateway_config.model,
+            instructions=await build_instructions(request, instructions, long_term),
+            llm_timeout_s=gateway_config.timeout_s,
+            allowed_tool_names=allowed,
+            context=context,
         )
-        return await agent.run(request)
+
+        async with create_metered_llm_client(
+            gateway_config, ledger=ledger, labels=labels
+        ) as llm_client:
+            agent = CoreAgent(
+                config=agent_config,
+                llm_client=llm_client,
+                history_store=history_store,
+                tool_registry=registry,
+                event_sink=TraceEventSink(run_span),
+            )
+            result = await agent.run(request)
+        run_span.set_attribute("agent.status", str(result.status))
+        if result.status != AgentStatus.COMPLETED:
+            mark_error(run_span, result.error.code if result.error else "agent_failed")
+        return result
