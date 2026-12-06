@@ -17,13 +17,18 @@ from datetime import UTC, datetime
 from types import TracebackType
 from typing import Self
 
+from opentelemetry import trace
+
 from assistant.core import (
+    FinishReason,
     LLMError,
     LLMResponse,
     Message,
     TokenLimitedLLMClient,
     ToolDefinition,
 )
+
+from ..observability import mark_error, span
 
 LOGGER_NAME = "assistant.gateway"
 _RESERVED = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
@@ -42,15 +47,21 @@ class JsonLogFormatter(logging.Formatter):
         for key, value in record.__dict__.items():
             if key not in _RESERVED and not key.startswith("_"):
                 data[key] = value
+        context = trace.get_current_span().get_span_context()
+        if context.is_valid:
+            data["trace_id"] = f"{context.trace_id:032x}"
+            data["span_id"] = f"{context.span_id:016x}"
         if record.exc_info and record.exc_info[0] is not None:
             data["exc_type"] = record.exc_info[0].__name__
         return json.dumps(data, ensure_ascii=False, default=str)
 
 
-def configure_json_logging(level: int = logging.INFO) -> logging.Handler:
-    """Attach a JSON stderr handler to the gateway logger (idempotent)."""
+def configure_json_logging(
+    level: int = logging.INFO, *, logger_name: str = LOGGER_NAME
+) -> logging.Handler:
+    """Attach a JSON stderr handler to one application logger (idempotent)."""
 
-    logger = logging.getLogger(LOGGER_NAME)
+    logger = logging.getLogger(logger_name)
     for handler in logger.handlers:
         if isinstance(handler.formatter, JsonLogFormatter):
             return handler
@@ -58,6 +69,7 @@ def configure_json_logging(level: int = logging.INFO) -> logging.Handler:
     handler.setFormatter(JsonLogFormatter())
     logger.addHandler(handler)
     logger.setLevel(level)
+    logger.propagate = False
     return handler
 
 
@@ -179,6 +191,19 @@ class MeteredLLMClient:
         model: str,
         max_output_tokens: int | None,
     ) -> LLMResponse:
+        with span("llm.call", {"gen_ai.request.model": model, "openinference.span.kind": "LLM"}):
+            return await self._complete(
+                messages, tools, model=model, max_output_tokens=max_output_tokens
+            )
+
+    async def _complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        model: str,
+        max_output_tokens: int | None,
+    ) -> LLMResponse:
         started = time.perf_counter()
         response: LLMResponse | None = None
         error_code: str | None = None
@@ -224,6 +249,23 @@ class MeteredLLMClient:
         max_output_tokens: int | None,
     ) -> None:
         usage = response.usage if response is not None else None
+        current = trace.get_current_span()
+        if response is not None:
+            current.set_attribute("gen_ai.response.finish_reasons", [str(response.finish_reason)])
+            if response.request_id is not None:
+                current.set_attribute("litellm.request_id", response.request_id)
+            if response.finish_reason == FinishReason.LENGTH:
+                mark_error(current, "output_limit")
+        if usage is not None:
+            for key, value in (
+                ("gen_ai.usage.input_tokens", usage.input_tokens),
+                ("gen_ai.usage.output_tokens", usage.output_tokens),
+                ("llm.token_count.total", usage.total_tokens),
+            ):
+                if value is not None:
+                    current.set_attribute(key, value)
+        if error_code is not None:
+            mark_error(current, error_code)
         extra: dict[str, object] = {
             "event": "llm.call",
             "model": model,

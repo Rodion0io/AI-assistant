@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from typing import Any
@@ -40,6 +41,7 @@ from assistant.core import (
 from assistant.core.context import validate_history
 from assistant.core.context_management import validate_summary
 
+from ..observability import span
 from .database import MemoryDatabase
 
 
@@ -113,11 +115,17 @@ class PostgresHistoryStore:
     def __init__(self, database: MemoryDatabase) -> None:
         self._db = database
 
+    @asynccontextmanager
+    async def _connection(self, operation: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
+        with span(operation, {"db.system.name": "postgresql"}):
+            async with self._db.connection() as conn:
+                yield conn
+
     # ------------------------------------------------------------------ reads
     async def count_messages(self, user_id: str, conversation_id: str) -> int:
         """Return the number of original messages stored for one dialogue."""
         try:
-            async with self._db.connection() as conn:
+            async with self._connection("history.count") as conn:
                 cursor = await conn.execute(
                     "SELECT message_count FROM conversations "
                     "WHERE user_id = %s AND conversation_id = %s",
@@ -133,7 +141,7 @@ class PostgresHistoryStore:
 
     async def load_context_snapshot(self, user_id: str, conversation_id: str) -> HistorySnapshot:
         try:
-            async with self._db.connection() as conn:
+            async with self._connection("history.load") as conn:
                 async with conn.transaction():
                     # One consistent snapshot of history, revision and summary.
                     await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -236,7 +244,7 @@ class PostgresHistoryStore:
             parts += [expected_revision, summary_update]
         digest = payload_sha256(api, *parts)
         try:
-            async with self._db.connection() as conn:
+            async with self._connection("history.commit") as conn:
                 async with conn.transaction():
                     await self._commit_locked(
                         conn,

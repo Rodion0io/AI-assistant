@@ -1,5 +1,7 @@
 # LLM-шлюз (Harness)
 
+Сквозные трассы, дашборд и поиск отдельной строки расхода описаны в [инструкции по наблюдаемости](OBSERVABILITY.md).
+
 Пошаговый запуск и проверка: [RUNNING.md](RUNNING.md).
 
 Единая точка всех вызовов моделей — **LiteLLM Proxy** ([config.yaml](../../config/litellm/config.yaml), [compose.gateway.yaml](../../compose.gateway.yaml)). Python-часть — пакет [assistant/harness/gateway](../../assistant/harness/gateway).

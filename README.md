@@ -65,6 +65,8 @@ CLI поддерживает временную историю одной сес
 
 ## Проверки
 
+Локальные трассы и расход можно посмотреть по [инструкции для Phoenix и LiteLLM](docs/harness/OBSERVABILITY.md).
+
 ```bash
 uv run pytest -q
 uv run ruff check .
