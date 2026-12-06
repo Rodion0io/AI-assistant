@@ -88,3 +88,18 @@
 В Git входят код, Compose, конфигурации моделей, шаблоны `.env.example` и `.env.telegram.example` и файлы зависимостей. Настройки с реальными ключами, виртуальное окружение и тома Docker остаются на машине. Чистый клон начинает с пустой истории.
 
 Для адресной проверки обработчиков без Telegram, LiteLLM и PostgreSQL используйте `uv run --locked pytest -q tests/test_telegram_bot.py`.
+
+## Google Календарь
+
+Включите **Google Calendar API** в Google Cloud, скачайте JSON клиента типа **Desktop app** и держите его вне репозитория. В режиме **External → Testing** добавьте свой Google-аккаунт в **Test users**. [Настройка Google OAuth](https://developers.google.com/workspace/calendar/api/quickstart/python)
+
+Из корня проекта запустите авторизацию с путём к JSON или папке, где лежит один файл `client_secret_*.json`.
+
+```powershell
+uv run --locked python -m assistant.capabilities.google_calendar_auth --credentials 'C:\path\to\client_secret.json'
+uv run --locked python -m assistant.capabilities.google_calendar
+```
+
+Выберите аккаунт в открывшемся браузере и подтвердите доступ. Бот использует сохранённое на компьютере подключение после запуска или перезапуска. Для запуска под другим системным пользователем авторизуйтесь под той же учётной записью, под которой будет работать бот.
+
+Попросите бота «Что у меня в календаре завтра?» или «Добавь встречу завтра с 14:00 до 15:00». Он читает основной календарь, а перед добавлением показывает название и время события для проверки. Отправьте `/calendar_confirm` с кодом из предпросмотра, чтобы записать событие, или `/calendar_cancel`, чтобы отменить. По умолчанию относительные даты рассчитываются в часовом поясе `Asia/Tomsk`. Часовой пояс можно задать в `ASSISTANT_TIME_ZONE`.

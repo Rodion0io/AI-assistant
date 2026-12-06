@@ -5,8 +5,8 @@
 ## Компоненты и архитектура
 
 - **Core** — собственный Agent Loop и native tool calling, клиент LLM-шлюза, инструменты, загрузчики инструкций, MCP tools-клиент, управление контекстом и compaction.
-- **Harness** — шлюз, постоянное хранение, очередь, пользовательские каналы, изолированные исполнители и наблюдаемость. Реализованы [LLM-шлюз](docs/harness/GATEWAY.md), [память](docs/harness/MEMORY.md) и [личный Telegram-бот](docs/harness/TELEGRAM.md). Запуск инфраструктуры — [RUNNING.md](docs/harness/RUNNING.md).
-- **Capabilities** — прикладные инструменты поиска, напоминаний, календарей и GitHub. Реализуются участниками команды через публичные контракты Core.
+- **Harness** — шлюз, постоянное хранение, очередь, пользовательские каналы, изолированные исполнители и наблюдаемость. Доступны [LLM-шлюз](docs/harness/GATEWAY.md), [память](docs/harness/MEMORY.md), [личный Telegram-бот](docs/harness/TELEGRAM.md) и [Docker-песочница локального CLI](docs/harness/LOCAL.md). Запуск инфраструктуры описан в [RUNNING.md](docs/harness/RUNNING.md), подключение интерфейсов — в [CHANNELS.md](docs/harness/CHANNELS.md).
+- **Capabilities** — веб-поиск, системные напоминания, личный календарь Google и расписание ТГУ. Локальная настройка описана в [LOCAL.md](docs/harness/LOCAL.md).
 
 Поток работы: канал → очередь/worker Harness → Core → LLM-шлюз → инструменты → ответ и атомарное сохранение. Core не импортирует конкретные Harness/Capabilities; зависимости связывает доверенная сборка. Команды агента выполняются только изолированным исполнителем Harness, без fallback на хост.
 
@@ -18,8 +18,13 @@ assistant/
 ├── harness/
 │   ├── gateway/          # LiteLLM: клиенты, эмбеддинги, ключи/бюджеты, учёт, admin CLI
 │   ├── memory/           # История диалогов и долговременная память (PostgreSQL + pgvector)
+│   ├── agent.py          # Сборка: Core + шлюз + память + инструменты
+│   ├── local.py          # Локальный CLI с прикладными инструментами
+│   ├── runtime.py        # Подготовка Docker и локального шлюза
+│   ├── sandbox.py        # Контейнерное исполнение shell
 │   ├── telegram_bot.py   # Личный чат с ассистентом в Telegram
-│   └── agent.py          # Сборка: Core + шлюз + память
+│   └── workspace.py      # Чтение файлов выбранной рабочей папки
+├── capabilities/        # Прикладные инструменты
 └── dev_cli.py            # Временный CLI: диалог и demo_echo
 tests/                  # Автоматические offline-тесты и явные тестовые адаптеры
 docs/common/            # Задание, архитектура, контракты, руководство интеграции
@@ -29,8 +34,6 @@ AGENTS.md               # Правила разработки репозитор
 pyproject.toml          # Python 3.12, зависимости и проверки
 uv.lock                 # Зафиксированные версии
 ```
-
-Каталоги production Harness и Capabilities создаются при их реализации; пустых модулей вместо них нет.
 
 ## Окружение и установка
 
@@ -48,6 +51,16 @@ Docker/Docker Compose, LiteLLM Proxy, PostgreSQL/pgvector и стек наблю
 Для повторения проверенного локального запуска используйте [инструкцию для Windows с Qwen 1.7B](docs/harness/LOCAL_QWEN_WINDOWS.md).
 
 Бот принимает текст из личного чата владельца, отправляет запросы через LiteLLM и хранит историю в PostgreSQL. Для запуска понадобятся токен от BotFather, числовой Telegram ID владельца и виртуальный ключ шлюза. См. [пошаговую настройку для PowerShell](docs/harness/TELEGRAM.md).
+
+## Локальный CLI AI Assistant
+
+После первичной настройки CLI запускается одной командой. Он подготавливает песочницу, при необходимости поднимает настроенный локальный LiteLLM и читает файлы из выбранной рабочей папки.
+
+```powershell
+uv run --locked --env-file .env python -m assistant.harness.local
+```
+
+Первичная настройка, запуск с `--workspace` и сценарии защиты описаны в [инструкции запуска](docs/harness/LOCAL.md).
 
 ## Development CLI
 

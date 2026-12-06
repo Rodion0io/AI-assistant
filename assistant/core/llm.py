@@ -87,6 +87,7 @@ class ChatCompletionsClient:
         max_response_bytes: int = 4 * 1024 * 1024,
         transport: httpx.AsyncBaseTransport | None = None,
         output_limit_field: str = "max_completion_tokens",
+        required_first_tool: str | None = None,
     ) -> None:
         try:
             if output_limit_field not in ("max_completion_tokens", "max_tokens"):
@@ -107,6 +108,8 @@ class ChatCompletionsClient:
                 raise ValueError
             if model is not None:
                 _text(model)
+            if required_first_tool is not None:
+                _text(required_first_tool)
             if isinstance(timeout_s, bool) or not isfinite(timeout_s) or timeout_s <= 0:
                 raise ValueError
             if (
@@ -119,6 +122,7 @@ class ChatCompletionsClient:
             pass
         else:
             self._output_limit_field = output_limit_field
+            self._required_first_tool = required_first_tool
             self._endpoint = url
             self._model = model
             self._api_key = api_key
@@ -201,7 +205,14 @@ class ChatCompletionsClient:
         _cancel_checkpoint()
         if self.is_closed:
             raise _error("llm_unavailable", "LLM client is closed.")
-        payload = self._serialize(messages, tools, model if model is not None else self._model)
+        required_tool = (
+            self._required_first_tool
+            if tools and messages and messages[-1].role == MessageRole.USER
+            else None
+        )
+        payload = self._serialize(
+            messages, tools, model if model is not None else self._model, required_tool
+        )
         if max_output_tokens is not None:
             data = json.loads(payload)
             data[self._output_limit_field] = max_output_tokens
@@ -233,13 +244,22 @@ class ChatCompletionsClient:
             raise problem
         if not 200 <= response.status_code < 300:
             raise self._http_error(response.status_code, bytes(body))
-        return self._deserialize(bytes(body), response.headers.get("x-request-id"))
+        completion = self._deserialize(bytes(body), response.headers.get("x-request-id"))
+        if required_tool is not None and completion.finish_reason in (
+            FinishReason.STOP,
+            FinishReason.TOOL_CALLS,
+        ):
+            calls = completion.message.tool_calls
+            if not calls or any(call.name != required_tool for call in calls):
+                raise _error("required_tool_missing", "The model did not call the required tool.")
+        return completion
 
     @staticmethod
     def _serialize(
         messages: Sequence[Message],
         tools: Sequence[ToolDefinition],
         model: str | None,
+        required_tool: str | None = None,
     ) -> bytes:
         try:
             selected = _text(model)
@@ -293,6 +313,13 @@ class ChatCompletionsClient:
                         }
                     )
                 payload["tools"] = definitions
+                if required_tool is not None:
+                    if required_tool not in names:
+                        raise ValueError("required tool is not available")
+                    payload["tool_choice"] = {
+                        "type": "function",
+                        "function": {"name": required_tool},
+                    }
             return json.dumps(
                 payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
             ).encode("utf-8")
