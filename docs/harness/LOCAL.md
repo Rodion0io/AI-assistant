@@ -14,7 +14,7 @@
 uv run --locked --env-file .env python -m assistant.harness.local
 ```
 
-CLI при необходимости запускает установленный Docker Desktop, ждёт готовности Docker и собирает образ `ai-assistant-sandbox:0.4`. Если настроен локальный адрес LiteLLM на порту 4000, CLI проверяет сервис и при необходимости поднимает его через Docker Compose. Когда для этого требуется локальный Ollama, CLI запускает установленный `ollama serve`. Первый запуск может занять несколько минут из-за загрузки образов. Удалённый LiteLLM используется по указанному адресу.
+CLI при необходимости запускает установленный Docker Desktop, ждёт готовности Docker и собирает образ `ai-assistant-sandbox:0.5`. Если настроен локальный адрес LiteLLM на порту 4000, CLI проверяет сервис и при необходимости поднимает его через Docker Compose. Когда для этого требуется локальный Ollama, CLI запускает установленный `ollama serve`. Первый запуск может занять несколько минут из-за загрузки образов. Удалённый LiteLLM используется по указанному адресу.
 
 Песочница и системные напоминания включены по умолчанию. Флаг `--no-shell` отключает контейнерный инструмент, а `--no-reminders` отключает напоминания и подходит для запуска без рабочего стола. Локальный LiteLLM из Compose всё равно требует Docker. Команда `/exit` завершает сеанс.
 
@@ -52,7 +52,9 @@ Core предоставляет инструменты чтения UTF-8-фай
 uv run --locked --env-file .env python -m assistant.harness.local --workspace "C:\Projects\demo" --git
 ```
 
-Инструмент `git` поддерживает status, diff, log, просмотр и создание веток, переключение ветки, добавление файлов в индекс и снятие из индекса. Коммит создаётся через `git_commit` из индекса Git. Имя и почту автора можно задать в настройках самого репозитория или через `ASSISTANT_GIT_AUTHOR_NAME` и `ASSISTANT_GIT_AUTHOR_EMAIL` в локальном `.env`.
+Инструмент `git` поддерживает status, diff, log, работу с ветками и индексом. Модель выбирает следующую операцию по запросу и результатам предыдущих вызовов. Коммит создаётся через `git_commit` из индекса Git. Имя и почту автора можно задать в настройках репозитория или через `ASSISTANT_GIT_AUTHOR_NAME` и `ASSISTANT_GIT_AUTHOR_EMAIL` в локальном `.env`.
+
+Для отдельной рабочей копии попросите «Создай worktree для ветки feature/docs от main». Агент создаст каталог через `git worktree` и выберет новую копию для Git-команд. Инструменты чтения файлов перейдут в неё со следующего сообщения. Можно попросить показать список копий, выбрать одну из них или вернуться к исходному репозиторию.
 
 Для `git_push` и изменений issues или PR добавьте флаг `--git-publish` и укажите `ASSISTANT_GITHUB_TOKEN` в локальном `.env`. Токен должен давать доступ к репозиторию `origin` с правами **Contents: Read and write** для push и merge, **Issues: Read and write** для issues, **Pull requests: Read and write** для PR. Сетевые Git-операции используют GitHub origin по HTTPS и текущую ветку. Pull выполняется только при fast-forward. Инструмент `github_manage` работает с issues, PR и комментариями в выбранном origin. Для merge нужен SHA текущего коммита PR из `github_items`. [Права GitHub REST API](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 

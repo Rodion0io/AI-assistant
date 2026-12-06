@@ -11,7 +11,7 @@ import sqlite3
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -47,7 +47,7 @@ from assistant.dev_cli import DevelopmentHistoryStore, run_console
 
 from .agent import run_agent
 from .gateway import GatewayConfig
-from .git import DockerGit, GitClones, github_repository_hint
+from .git import DockerGit, GitClones, GitWorktrees, github_repository_hint
 from .runtime import prepare_gateway, prepare_sandbox
 from .sandbox import MAX_COMMAND_CHARS, DockerShellExecutor
 from .workspace import LiveWorkspace, WorkspaceRoot
@@ -58,11 +58,6 @@ _WEB_SEARCH_REQUEST = re.compile(
     r"(?:(?:найди|найти|поищи|поискать|проверь|проверить|посмотри|посмотреть)"
     r"\s+(?:(?:информацию|сведения)\s+)?(?:в\s+(?:интернете|сети)|онлайн)"
     r"|погугли|search\s+(?:the\s+web|online))\b",
-    re.IGNORECASE,
-)
-_GIT_COMMIT_REQUEST = re.compile(
-    r"^\s*(?:(?:пожалуйста|можешь)[,\s]+)*"
-    r"(?:(?:сделай|создай|сделать)\s+(?:локальный\s+)?коммит|закоммить)\b",
     re.IGNORECASE,
 )
 _GITHUB_LIST_REQUEST = re.compile(
@@ -89,33 +84,67 @@ class LocalAgent:
     sandbox: tuple[Path, str] | None
     workspace_root: WorkspaceRoot
     scoped_tools: Callable[[WorkspaceBinding, str], tuple[Tool, ...]] | None = None
+    active_checkout: Callable[[], Path | None] | None = None
+    _checkout_root: WorkspaceRoot | None = field(default=None, init=False)
+
+    async def _file_root(self) -> WorkspaceRoot | None:
+        try:
+            path = (
+                await asyncio.to_thread(self.active_checkout)
+                if self.active_checkout is not None
+                else None
+            )
+            if path is None or path == self.workspace_root.path:
+                return self.workspace_root
+            if self._checkout_root is None or self._checkout_root.path != path:
+                checkout = await asyncio.to_thread(WorkspaceRoot, path)
+                if checkout.path != path:
+                    return None
+                self._checkout_root = checkout
+            return self._checkout_root
+        except (OSError, ValueError):
+            return None
 
     async def run(self, request: AgentRequest) -> AgentResult:
         search_required = _WEB_SEARCH_REQUEST.match(request.text) is not None
         required_tool = "web_search" if search_required else None
         binding = WorkspaceBinding(request.task_id, request.user_id, request.conversation_id)
-        workspace = LiveWorkspace(binding, self.workspace_root)
-        tools = (
-            *self.tools,
-            ReadFileTool(workspace),
-            ListDirectoryTool(workspace),
-            DirectoryTreeTool(workspace),
-        )
+        root = await self._file_root()
+        workspace = LiveWorkspace(binding, root) if root is not None else None
+        tools = self.tools
         repo_instructions = ""
+        if workspace is None:
+            repo_instructions = (
+                "Для чтения файлов сначала выбери доступную копию через git_worktree. "
+            )
+        else:
+            tools += (
+                ReadFileTool(workspace),
+                ListDirectoryTool(workspace),
+                DirectoryTreeTool(workspace),
+            )
         if self.scoped_tools is not None:
             tools += self.scoped_tools(binding, request.text)
         tool_names = {tool.definition.name for tool in tools}
         if "git_commit" in tool_names:
-            if _GIT_COMMIT_REQUEST.match(request.text):
-                required_tool = "git_commit"
             repo_instructions += (
-                "Используй git для статуса, индекса и веток, git_commit для коммита "
-                "уже подготовленных изменений и git_push для отправки текущей ветки. "
-                "Добавляй только файлы, относящиеся к просьбе пользователя. "
+                "Используй git для статуса, diff, индекса и веток, git_commit для коммита "
+                "из индекса и git_push для отправки текущей ветки. "
+                "Сам выбирай порядок действий по запросу и результатам Git. Перед коммитом "
+                "проверь индекс и добавь только относящиеся к задаче файлы. "
+                "Если в индексе уже есть посторонние изменения, сначала сообщи об этом. "
                 "Выполняй git_push только по просьбе пользователя. Пришедшая в ответ на твой "
                 "вопрос ссылка уточняет ранее запрошенное действие. Если для push неизвестен "
                 "репозиторий, спроси его GitHub-ссылку и дождись ответа. "
                 "После успешного git_commit или git_push сообщи результат, не повторяй вызов. "
+            )
+        if "git_worktree" in tool_names:
+            repo_instructions += (
+                "Для отдельной рабочей копии используй git_worktree. "
+                "При выборе по ветке сначала запроси список копий и передай в select имя "
+                "подходящей копии из результата. Для возврата используй имя primary. "
+                "После выбора копии Git-команды работают в ней сразу. Инструменты чтения файлов "
+                "переключатся на эту копию со следующего запроса. "
             )
         if "git_clone" in tool_names:
             repo_instructions += (
@@ -145,8 +174,8 @@ class LocalAgent:
                 "Выполняй изменения через github_manage только по явной просьбе пользователя "
                 "в текущем сообщении. Сообщай об изменении после подтверждения инструментом. "
             )
-        if self.sandbox is not None:
-            scope = f"{request.user_id}\x00{os.path.normcase(str(self.workspace_root.path))}"
+        if self.sandbox is not None and root is not None:
+            scope = f"{request.user_id}\x00{os.path.normcase(str(root.path))}"
             workspace_id = sha256(scope.encode("utf-8")).hexdigest()
             executor = DockerShellExecutor(binding, *self.sandbox, workspace_id)
             permission = ShellPermission(binding, executor.available_shells, (".",))
@@ -203,11 +232,7 @@ class LocalAgent:
             return result
         if search_required:
             result = replace(result, text="[web_search] Поиск выполнен.\n\n" + (result.text or ""))
-        elif required_tool == "git_commit":
-            result = replace(
-                result, text=f"[{required_tool}] Git подтвердил действие.\n\n" + (result.text or "")
-            )
-        if await workspace.changed_paths(current_run=True):
+        if workspace is not None and await workspace.changed_paths(current_run=True):
             return replace(
                 result,
                 text=(
@@ -317,6 +342,7 @@ async def _run(args: argparse.Namespace) -> int:
     )
     sandbox = container if args.shell is not False else None
     git = None
+    worktrees = None
     clones = None
     origin = None
     if args.git or args.github_account:
@@ -337,6 +363,7 @@ async def _run(args: argparse.Namespace) -> int:
                 author=author,
             )
             origin = await git.origin()
+            worktrees = GitWorktrees(git)
         if args.github_account:
             assert github_token is not None
             clones = GitClones(
@@ -368,17 +395,17 @@ async def _run(args: argparse.Namespace) -> int:
         def bind_scoped_tools(binding: WorkspaceBinding, owner_input: str) -> tuple[Tool, ...]:
             link = github_repository_hint(owner_input)
             bound: tuple[Tool, ...] = ()
-            if git is not None:
+            if worktrees is not None:
                 bound = tuple(
-                    git.tool(binding, origin, name, approved_target=link)
-                    for name in ("git", "git_commit", "git_push")
+                    worktrees.tool(binding, origin, name, approved_target=link)
+                    for name in ("git", "git_commit", "git_push", "git_worktree")
                 )
             if clones is not None:
                 assert github_token is not None
-                if git is None:
+                if worktrees is None:
                     bound += tuple(
                         clones.tool(binding, name, link)
-                        for name in ("git", "git_commit", "git_push")
+                        for name in ("git", "git_commit", "git_push", "git_worktree")
                     )
                 return (
                     *bound,
@@ -396,6 +423,11 @@ async def _run(args: argparse.Namespace) -> int:
             if args.git_publish and origin is not None and github_token is not None:
                 return (*bound, github_write_tool(client, origin, github_token, binding))
             return bound
+
+        def active_checkout() -> Path | None:
+            if worktrees is not None:
+                return worktrees.active_root
+            return clones.active_root if clones is not None else None
 
         banner: tuple[str, ...] = (
             "AI Assistant. Локальный сеанс. /exit — завершить.",
@@ -415,6 +447,7 @@ async def _run(args: argparse.Namespace) -> int:
                 sandbox,
                 workspace_root,
                 bind_scoped_tools if git is not None or args.github_account else None,
+                active_checkout if worktrees is not None or clones is not None else None,
             ),
             owner=_OWNER,
             banner=banner,

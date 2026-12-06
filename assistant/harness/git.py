@@ -7,10 +7,10 @@ import os
 import re
 import stat
 from base64 import b64encode
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 from assistant.capabilities.tools import (
@@ -47,6 +47,9 @@ _READ = {
     "log": ("log", "-n", "15", "--oneline"),
     "branches": ("branch", "--all", "--list"),
 }
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,119}")
+_WORKTREE_NAME = re.compile(r"worktree-[a-z0-9-]{1,42}-[a-f0-9]{12}")
+_ADMIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 _REMOTE_OPERATIONS = ("fetch", "pull", "push")
 _ORIGIN = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
@@ -93,6 +96,66 @@ def _ordinary_directory(path: Path) -> bool:
     )
 
 
+def _ordinary_absolute_directory(path: Path) -> bool:
+    return _ordinary_directory(path) and path.resolve(strict=True) == path
+
+
+def _metadata(path: Path) -> str:
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or info.st_size > 8192
+    ):
+        raise ValueError("Invalid linked worktree metadata.")
+    with path.open(encoding="utf-8") as stream:
+        return stream.read(8193).rstrip("\r\n")
+
+
+def _replace_metadata(path: Path, content: str) -> None:
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            dir=path.parent, mode="w", encoding="utf-8", newline="\n", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(content + "\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _worktree_admin(common: Path, name: str) -> Path:
+    parent = common / "worktrees"
+    if (
+        _ADMIN_NAME.fullmatch(name) is None
+        or not _ordinary_absolute_directory(common)
+        or not _ordinary_absolute_directory(parent)
+    ):
+        raise ValueError("Invalid linked worktree directory.")
+    admin = parent / name
+    if not _ordinary_absolute_directory(admin) or _metadata(admin / "commondir") != "../..":
+        raise ValueError("Invalid linked worktree directory.")
+    return admin
+
+
+def _linked_gitdir(root: Path, admin: Path) -> bool:
+    return (
+        _ordinary_absolute_directory(root)
+        and _worktree_admin(admin.parent.parent, admin.name) == admin
+        and _metadata(root / ".git") == f"gitdir: {admin.as_posix()}"
+        and _metadata(admin / "gitdir") == (root / ".git").as_posix()
+    )
+
+
+def _branch(value: str) -> str:
+    if _BRANCH.fullmatch(value) is None:
+        raise CapabilityError("invalid_arguments", "Use a branch name or commit SHA.")
+    return value
+
+
 def _git_output(output: _DockerResult) -> dict[str, JsonValue]:
     if output.code:
         detail = output.stderr.strip() or output.stdout.strip() or "Git returned an error."
@@ -111,6 +174,23 @@ def _operation(name: str, args: Arguments) -> str:
 def _git_tool(
     name: str, execute: Handler, binding: WorkspaceBinding, *, origin: str | None = None
 ) -> Tool:
+    if name == "git_worktree":
+        return CapabilityTool(
+            name,
+            "Create, list, or select separate Git working trees. Create changes the active "
+            "Git checkout for subsequent calls. It needs a new branch and takes an optional "
+            "base revision (HEAD by default). List shows checkout names, branches, and paths. "
+            "Select uses a checkout name shown by list, or primary.",
+            {
+                "operation": {"enum": ["create", "list", "select"]},
+                "branch": text_property(120),
+                "base": text_property(120),
+                "name": text_property(80),
+            },
+            ["operation"],
+            execute,
+            binding=binding,
+        )
     if name == "git_commit":
         return CapabilityTool(
             name,
@@ -185,6 +265,7 @@ class DockerGit:
     token: str | None = field(default=None, repr=False)
     publish: bool = False
     author: tuple[str, str] | None = None
+    admin: Path | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -197,12 +278,25 @@ class DockerGit:
         self._check_git_directory()
 
     def _check_git_directory(self) -> None:
+        if self.admin is not None:
+            try:
+                if _linked_gitdir(self.root, self.admin):
+                    return
+            except (OSError, ValueError):
+                pass
+            raise ValueError("Связанная рабочая копия Git недоступна.")
         if not _ordinary_directory(self.root / ".git"):
             raise ValueError("Режиму --git нужна обычная папка .git в корне workspace.")
 
+    @property
+    def _local(self) -> tuple[str, ...]:
+        if self.admin is None:
+            return _LOCAL
+        return (*_LOCAL[:-2], f"--git-dir=/common/worktrees/{self.admin.name}", _LOCAL[-1])
+
     async def origin(self) -> str | None:
         result = await self._execute(
-            (*_LOCAL, "config", "--local", "--no-includes", "--get", "remote.origin.url")
+            (*self._local, "config", "--local", "--no-includes", "--get", "remote.origin.url")
         )
         return _repository(result.stdout.strip()) if not result.code else None
 
@@ -229,10 +323,12 @@ class DockerGit:
     ) -> dict[str, JsonValue]:
         operation = _operation(name, args)
         if operation in _READ:
-            return _git_output(await self._execute((*_LOCAL, *_READ[operation])))
+            return _git_output(await self._execute((*self._local, *_READ[operation])))
         if operation not in _REMOTE_OPERATIONS:
             return _git_output(
-                await self._execute((*_LOCAL, *self._local_write(operation, args)), writable=True)
+                await self._execute(
+                    (*self._local, *self._local_write(operation, args)), writable=True
+                )
             )
 
         target = origin
@@ -275,6 +371,7 @@ class DockerGit:
                     "/usr/local/lib/assistant/git_transfer.py",
                     operation,
                     f"https://github.com/{target}.git",
+                    *(() if self.admin is None else (f"/common/worktrees/{self.admin.name}",)),
                 ),
                 writable=operation != "push",
                 network=True,
@@ -289,21 +386,26 @@ class DockerGit:
         if operation == "commit":
             return ("commit", "--no-gpg-sign", "-m", argument_text(args, "message"))
         if operation in ("create_branch", "switch_branch"):
-            branch = argument_text(args, "branch")
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,119}", branch) is None:
-                raise CapabilityError("invalid_arguments", "Use a valid local branch name.")
+            branch = _branch(argument_text(args, "branch"))
             if operation == "create_branch":
                 return ("branch", "--", branch)
             return ("switch", "--no-recurse-submodules", "--", branch)
         raise CapabilityError("invalid_arguments", "Unknown Git operation.")
 
     async def _execute(
-        self, command: tuple[str, ...], *, writable: bool = False, network: bool = False
+        self,
+        command: tuple[str, ...],
+        *,
+        writable: bool = False,
+        network: bool = False,
+        mounts: tuple[tuple[Path, str], ...] = (),
     ) -> _DockerResult:
         try:
             await asyncio.to_thread(self._check_git_directory)
         except ValueError as exc:
             raise CapabilityError("git_workspace_unavailable", str(exc)) from None
+        if self.admin is not None:
+            mounts += ((self.admin.parent.parent, "/common"),)
         return await _run_git_container(
             self.docker,
             self.image,
@@ -313,7 +415,172 @@ class DockerGit:
             network=network,
             token=self.token,
             author=self.author,
+            mounts=mounts,
         )
+
+
+@dataclass
+class GitWorktrees:
+    primary: DockerGit
+    active: str = field(default="primary", init=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    def _collection(self, *, create: bool = False) -> Path:
+        if not _ordinary_absolute_directory(self.primary.root):
+            raise ValueError("Invalid primary checkout directory.")
+        parent = self.primary.root.parent / ".assistant-worktrees"
+        repository_id = sha256(os.fsencode(self.primary.root)).hexdigest()[:16]
+        for directory in (parent, parent / repository_id):
+            if create:
+                directory.mkdir(exist_ok=True)
+            if os.path.lexists(directory) and not _ordinary_absolute_directory(directory):
+                raise ValueError("Invalid worktree storage directory.")
+        return parent / repository_id
+
+    def _runner(self, name: str) -> DockerGit:
+        if name == "primary":
+            return self.primary
+        if _WORKTREE_NAME.fullmatch(name) is None:
+            raise ValueError("Invalid worktree name.")
+        path = self._collection() / name
+        prefix = f"gitdir: {(self.primary.root / '.git' / 'worktrees').as_posix()}/"
+        if not _ordinary_absolute_directory(path):
+            raise ValueError("Worktree does not exist.")
+        pointer = _metadata(path / ".git")
+        if not pointer.startswith(prefix):
+            raise ValueError("Worktree does not belong to this repository.")
+        admin = _worktree_admin(self.primary.root / ".git", pointer[len(prefix) :])
+        return replace(self.primary, root=path, admin=admin)
+
+    @property
+    def active_root(self) -> Path:
+        return self._runner(self.active).root
+
+    @staticmethod
+    def _detail(name: str, runner: DockerGit) -> dict[str, JsonValue]:
+        branch: str | None = None
+        try:
+            runner._check_git_directory()
+            head = _metadata((runner.admin or runner.root / ".git") / "HEAD")
+            prefix = "ref: refs/heads/"
+            if head.startswith(prefix) and len(head) <= 256 and "\n" not in head:
+                branch = head[len(prefix) :]
+        except (OSError, ValueError):
+            pass
+        return {"name": name, "branch": branch, "path": str(runner.root)}
+
+    def _list(self) -> dict[str, JsonValue]:
+        collection = self._collection()
+        names: list[JsonValue] = ["primary"]
+        details: list[JsonValue] = [self._detail("primary", self.primary)]
+        if collection.is_dir():
+            for entry in sorted(collection.iterdir()):
+                try:
+                    runner = self._runner(entry.name)
+                except (OSError, ValueError):
+                    continue
+                names.append(entry.name)
+                details.append(self._detail(entry.name, runner))
+        return {"active": self.active, "worktrees": names, "details": details}
+
+    def _reserve(self, name: str) -> Path:
+        root = self._collection(create=True) / name
+        if os.path.lexists(root):
+            raise CapabilityError("git_worktree_exists", f"Worktree already exists: {name}.")
+        root.mkdir()
+        return root
+
+    def _finish(self, root: Path, mount: str) -> None:
+        marker, admin_prefix = root / ".git", "gitdir: /repo/.git/worktrees/"
+        if not _ordinary_absolute_directory(root):
+            raise ValueError("Worktree directory changed.")
+        pointer = _metadata(marker)
+        if not pointer.startswith(admin_prefix):
+            raise ValueError("Invalid worktree metadata.")
+        admin = _worktree_admin(self.primary.root / ".git", pointer[len(admin_prefix) :])
+        back_pointer = admin / "gitdir"
+        if _metadata(back_pointer) != f"{mount}/.git":
+            raise ValueError("Invalid worktree back pointer.")
+        _replace_metadata(back_pointer, marker.as_posix())
+        _replace_metadata(marker, f"gitdir: {admin.as_posix()}")
+        self._runner(root.name)
+
+    async def _create(self, args: Arguments) -> str:
+        branch = _branch(argument_text(args, "branch"))
+        base = _branch(argument_text(args, "base")) if "base" in args else "HEAD"
+        slug = re.sub(r"[^a-z0-9-]", "-", branch.lower())[:42]
+        name = f"worktree-{slug}-{sha256(branch.encode('ascii')).hexdigest()[:12]}"
+        root = await asyncio.to_thread(self._reserve, name)
+        mount = f"/linked/{name}"
+        try:
+            _git_output(
+                await self.primary._execute(
+                    (
+                        *self.primary._local,
+                        "worktree",
+                        "add",
+                        "--quiet",
+                        "-b",
+                        branch,
+                        "--",
+                        mount,
+                        base,
+                    ),
+                    writable=True,
+                    mounts=((root, mount),),
+                )
+            )
+            await asyncio.to_thread(self._finish, root, mount)
+        except (OSError, ValueError):
+            try:
+                await asyncio.to_thread(root.rmdir)
+            except OSError:
+                pass
+            raise
+        return name
+
+    async def _perform(
+        self, name: str, args: Arguments, origin: str | None, *, approved_target: str | None
+    ) -> dict[str, JsonValue]:
+        async with self._lock:
+            try:
+                if name != "git_worktree":
+                    runner = await asyncio.to_thread(self._runner, self.active)
+                    return await runner._perform(
+                        name, args, origin, approved_target=approved_target
+                    )
+                operation = argument_text(args, "operation")
+                if operation == "list":
+                    return await asyncio.to_thread(self._list)
+                if operation == "create":
+                    selected = await self._create(args)
+                elif operation == "select":
+                    selected = argument_text(args, "name")
+                else:
+                    raise CapabilityError("invalid_arguments", "Unknown worktree operation.")
+                runner = await asyncio.to_thread(self._runner, selected)
+                detail = await asyncio.to_thread(self._detail, selected, runner)
+                self.active = selected
+                return {"active": selected, "branch": detail["branch"], "path": detail["path"]}
+            except CapabilityError:
+                raise
+            except (OSError, ValueError):
+                raise CapabilityError(
+                    "git_workspace_unavailable", "Рабочая копия Git недоступна."
+                ) from None
+
+    def tool(
+        self,
+        binding: WorkspaceBinding,
+        origin: str | None,
+        name: str = "git_worktree",
+        *,
+        approved_target: str | None = None,
+    ) -> Tool:
+        async def execute(args: Arguments, _: ToolContext) -> dict[str, JsonValue]:
+            return await self._perform(name, args, origin, approved_target=approved_target)
+
+        return _git_tool(name, execute, binding, origin=origin)
 
 
 @dataclass
@@ -328,6 +595,16 @@ class GitClones:
     author: tuple[str, str] | None = None
     active: str | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _worktrees: dict[str, GitWorktrees] = field(default_factory=dict, init=False, repr=False)
+
+    @property
+    def active_root(self) -> Path | None:
+        if self.active is None:
+            return None
+        storage = self._worktrees.get(self.active.casefold())
+        if storage is not None:
+            return storage.active_root
+        return self._local_checkout(self.active).root
 
     def _collection(self) -> Path:
         collection = self.workspace / "github"
@@ -450,7 +727,8 @@ class GitClones:
                 )
             async with self._lock:
                 runner = await self._checkout(repository)
-                result = await runner._perform(
+                worktrees = self._worktrees.setdefault(repository.casefold(), GitWorktrees(runner))
+                result = await worktrees._perform(
                     name, args, repository, approved_target=approved_repository
                 )
                 self.active = repository
@@ -469,6 +747,7 @@ async def _run_git_container(
     network: bool = False,
     token: str | None = None,
     author: tuple[str, str] | None = None,
+    mounts: tuple[tuple[Path, str], ...] = (),
 ) -> _DockerResult:
     if not root.is_absolute() or any(char in str(root) for char in ',\r\n"'):
         raise CapabilityError("git_workspace_unavailable", "Некорректный путь для монтирования.")
@@ -477,6 +756,14 @@ async def _run_git_container(
     gid = getattr(os, "getgid", lambda: 65532)()
     user = f"{uid}:{gid}"
     mount = f"type=bind,source={root},target=/repo"
+    mount_flags: list[str] = []
+    for path, target in mounts:
+        if not path.is_absolute() or any(char in str(path) for char in ',\r\n"'):
+            raise CapabilityError(
+                "git_workspace_unavailable", "Некорректный путь для монтирования."
+            )
+        extra_mount = f"type=bind,source={path},target={target}"
+        mount_flags += ["--mount", extra_mount if writable else f"{extra_mount},readonly"]
     env = os.environ.copy()
     forwarded: list[str] = []
     auth = ""
@@ -513,6 +800,7 @@ async def _run_git_container(
                 *forwarded,
                 "--mount",
                 mount if writable else f"{mount},readonly",
+                *mount_flags,
                 image,
                 "/usr/bin/timeout",
                 "--signal=KILL",

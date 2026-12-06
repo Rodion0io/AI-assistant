@@ -128,8 +128,6 @@ class _RunLLM:
             return selected, budget
         if messages[-1].role == MessageRole.TOOL:
             self._require_tool_result(messages)
-            if self._required_first_tool == "git_commit":
-                return tuple(tool for tool in tools if tool.name != self._required_first_tool), None
         return tools, None
 
     def _require_tool_result(self, messages: Sequence[Message]) -> None:

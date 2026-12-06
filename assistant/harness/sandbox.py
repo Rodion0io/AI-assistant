@@ -21,7 +21,7 @@ from assistant.core import (
     WorkspaceBinding,
 )
 
-SANDBOX_IMAGE = "ai-assistant-sandbox:0.4"
+SANDBOX_IMAGE = "ai-assistant-sandbox:0.5"
 MAX_COMMAND_CHARS = 8_000
 _VOLUME_PREFIX = "ai-assistant-workspace-"
 _VOLUME_LABEL = "org.ai-assistant.sandbox"
