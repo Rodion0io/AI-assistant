@@ -42,7 +42,10 @@ from assistant.core.context import validate_history
 from assistant.core.context_management import validate_summary
 
 from ..observability import span
+from .commands import memory_command
 from .database import MemoryDatabase
+from .long_term import LongTermMemory
+from .task_queue import PostgresTaskQueue
 
 
 def _unavailable() -> HistoryStoreError:
@@ -114,6 +117,11 @@ class PostgresHistoryStore:
 
     def __init__(self, database: MemoryDatabase) -> None:
         self._db = database
+        self._memory = LongTermMemory(database, embedder=None)
+        self.queue = PostgresTaskQueue(database.config)
+
+    async def memory_reply(self, request: AgentRequest) -> str | None:
+        return await memory_command(self._memory, request)
 
     @asynccontextmanager
     async def _connection(self, operation: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
@@ -138,6 +146,18 @@ class PostgresHistoryStore:
 
     async def load_history(self, user_id: str, conversation_id: str) -> Sequence[Message]:
         return (await self.load_context_snapshot(user_id, conversation_id)).messages
+
+    async def load_run_messages(self, request: AgentRequest) -> tuple[Message, ...]:
+        try:
+            async with self._connection("history.load_run") as conn:
+                cursor = await conn.execute(
+                    "SELECT role, content, tool_calls, tool_call_id FROM conversation_messages "
+                    "WHERE user_id = %s AND conversation_id = %s AND task_id = %s ORDER BY seq",
+                    (request.user_id, request.conversation_id, request.task_id),
+                )
+                return tuple(_row_to_message(*row) for row in await cursor.fetchall())
+        except psycopg.Error:
+            raise _unavailable() from None
 
     async def load_context_snapshot(self, user_id: str, conversation_id: str) -> HistorySnapshot:
         try:

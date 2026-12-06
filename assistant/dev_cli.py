@@ -64,6 +64,19 @@ class DevelopmentConfig:
         )
 
 
+def tool_result_contents(messages: Sequence[Message], tool_name: str) -> tuple[str, ...]:
+    call_ids = {
+        call.id for message in messages for call in message.tool_calls if call.name == tool_name
+    }
+    return tuple(
+        message.content
+        for message in messages
+        if message.role == MessageRole.TOOL
+        and message.tool_call_id in call_ids
+        and message.content is not None
+    )
+
+
 class DevelopmentHistoryStore:
     """Volatile session history, with atomic/idempotent commit in one event loop.
 
@@ -82,17 +95,7 @@ class DevelopmentHistoryStore:
         commit = self._commits.get(request.task_id)
         if commit is None or commit[0] != request:
             return ()
-        messages = commit[1]
-        call_ids = {
-            call.id for message in messages for call in message.tool_calls if call.name == tool_name
-        }
-        return tuple(
-            message.content
-            for message in messages
-            if message.role == MessageRole.TOOL
-            and message.tool_call_id in call_ids
-            and message.content is not None
-        )
+        return tool_result_contents(commit[1], tool_name)
 
     async def commit_run(
         self,
@@ -258,13 +261,15 @@ async def run_session(
     write: Callable[[str], None],
     write_error: Callable[[str], None],
     owner: str | None = None,
+    conversation_id: str | None = None,
     banner: tuple[str, ...] = (
         "Development CLI. История временная. /exit — завершить; Ctrl+C — прервать и выйти.",
         "Для проверки Native Tool Calling попросите вызвать demo_echo с текстом.",
     ),
 ) -> int:
     """Sequential session; Ctrl+C cancels the caller and exits, not an automatic retry."""
-    user_id, conversation_id = owner or uuid4().hex, uuid4().hex
+    user_id = owner or uuid4().hex
+    conversation_id = conversation_id or uuid4().hex
     for line in banner:
         write(line)
     while True:
@@ -315,7 +320,9 @@ def _stderr(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-async def run_console(agent: Agent, *, owner: str, banner: tuple[str, ...]) -> int:
+async def run_console(
+    agent: Agent, *, owner: str, banner: tuple[str, ...], conversation_id: str | None = None
+) -> int:
     terminal = _TerminalInput(sys.stdin, sys.stdout)
     try:
         return await run_session(
@@ -324,6 +331,7 @@ async def run_console(agent: Agent, *, owner: str, banner: tuple[str, ...]) -> i
             write=print,
             write_error=_stderr,
             owner=owner,
+            conversation_id=conversation_id,
             banner=banner,
         )
     finally:

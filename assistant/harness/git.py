@@ -509,6 +509,21 @@ class GitWorktrees:
                 details.append(self._detail(entry.name, runner))
         return {"active": self.active, "worktrees": names, "details": details}
 
+    async def overview(self) -> str:
+        async with self._lock:
+            data = await asyncio.to_thread(self._list)
+        details = data["details"]
+        assert isinstance(details, list)
+        lines: list[str] = []
+        for item in details:
+            assert isinstance(item, dict)
+            name, branch, path = item["name"], item["branch"], item["path"]
+            label = branch if branch is not None else "detached HEAD"
+            if name == data["active"]:
+                lines.insert(0, f"Текущая ветка: {label}")
+            lines.append(f"- {name} [{label}] {path}")
+        return "\n".join(lines)
+
     def _reserve(self, name: str) -> Path:
         root = self._collection(create=True) / name
         if os.path.lexists(root):

@@ -28,6 +28,7 @@ from assistant.capabilities.external import (
     github_account_login,
     github_account_tools,
     github_write_tool,
+    is_web_search_request,
 )
 from assistant.capabilities.google_calendar import (
     CalendarEventDraft,
@@ -43,6 +44,7 @@ from assistant.core import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    HistoryStoreError,
     OperationError,
     ShellPermission,
     Tool,
@@ -54,21 +56,25 @@ from assistant.core.tools import (
     ListDirectoryTool,
     ReadFileTool,
 )
-from assistant.dev_cli import DevelopmentHistoryStore, run_console
+from assistant.dev_cli import DevelopmentHistoryStore, run_console, tool_result_contents
 
 from .agent import run_agent
+from .channels import shared_dialog_context, telegram_conversation_id, telegram_owner
 from .gateway import GatewayConfig
 from .git import DockerGit, GitClones, GitWorktrees, github_repository_hint
+from .memory import MemoryDatabaseConfig, PostgresHistoryStore
+from .memory.console import open_console_history
 from .runtime import prepare_gateway, prepare_sandbox
 from .sandbox import MAX_COMMAND_CHARS, DockerShellExecutor
 from .workspace import LiveWorkspace, WorkspaceRoot
 
 _OWNER = "local-owner"
-_WEB_SEARCH_REQUEST = re.compile(
-    r"^\s*(?:(?:пожалуйста|можешь)[,\s]+)*"
-    r"(?:(?:найди|найти|поищи|поискать|проверь|проверить|посмотри|посмотреть)"
-    r"\s+(?:(?:информацию|сведения)\s+)?(?:в\s+(?:интернете|сети)|онлайн)"
-    r"|погугли|search\s+(?:the\s+web|online))\b",
+_CAPABILITIES_REQUEST = re.compile(
+    r"(?:/help|(?:hi[,!]?\s+)?what can you do|что ты умеешь)[?!.]?", re.IGNORECASE
+)
+_GIT_OVERVIEW_REQUEST = re.compile(
+    r"(?:/worktrees|(?:покажи\s+)?(?:текущую\s+ветку(?:\s+и\s+список\s+worktree)?"
+    r"|список\s+worktree)|show\s+(?:the\s+)?current\s+branch|list\s+worktrees)[.?!]?",
     re.IGNORECASE,
 )
 _GITHUB_LIST_REQUEST = re.compile(
@@ -150,7 +156,7 @@ def _project_path(argument: str) -> Path:
 @dataclass
 class LocalAgent:
     gateway: GatewayConfig
-    history: DevelopmentHistoryStore
+    history: DevelopmentHistoryStore | PostgresHistoryStore
     tools: tuple[Tool, ...]
     sandbox: tuple[Path, str] | None
     workspace_root: WorkspaceRoot
@@ -158,6 +164,7 @@ class LocalAgent:
     active_checkout: Callable[[], Path | None] | None = None
     project_command: Callable[[str], Awaitable[str]] | None = None
     calendar: GoogleCalendarClient | None = None
+    git_overview: Callable[[], Awaitable[str]] | None = None
     _checkout_root: WorkspaceRoot | None = field(default=None, init=False)
     _pending_event: tuple[str, CalendarEventDraft] | None = field(default=None, init=False)
 
@@ -201,6 +208,25 @@ class LocalAgent:
             return None
 
     async def run(self, request: AgentRequest) -> AgentResult:
+        if request.text.strip() == "/queue":
+            if not isinstance(self.history, PostgresHistoryStore):
+                text = "Общая очередь доступна после подключения CLI к диалогу Telegram."
+            else:
+                try:
+                    text = await self.history.queue.describe(
+                        request.user_id, request.conversation_id
+                    )
+                except HistoryStoreError as exc:
+                    return AgentResult(request.task_id, AgentStatus.FAILED, error=exc.error)
+            return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
+        if _CAPABILITIES_REQUEST.fullmatch(request.text.strip()):
+            text = (
+                "Могу искать в интернете, читать рабочие файлы, смотреть расписание ТГУ, "
+                "работать с Google Календарём и напоминаниями, если они настроены."
+            )
+            if self.git_overview is not None:
+                text += " В этом сеансе также доступны Git-команды. /worktrees покажет ветку."
+            return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
         command, _, argument = request.text.strip().partition(" ")
         if command in {"/calendar_confirm", "/calendar_cancel"}:
             text = await self._calendar_command(command, argument)
@@ -228,7 +254,19 @@ class LocalAgent:
             if not action:
                 return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
             request = replace(request, text=action)
-        search_required = _WEB_SEARCH_REQUEST.match(request.text) is not None
+        if self.git_overview is not None and _GIT_OVERVIEW_REQUEST.fullmatch(request.text.strip()):
+            try:
+                text = await self.git_overview()
+            except (OSError, ValueError):
+                return AgentResult(
+                    request.task_id,
+                    AgentStatus.FAILED,
+                    error=OperationError(
+                        "git_workspace_unavailable", "Рабочая копия Git недоступна."
+                    ),
+                )
+            return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
+        search_required = is_web_search_request(request.text)
         required_tool = "web_search" if search_required else None
         binding = WorkspaceBinding(request.task_id, request.user_id, request.conversation_id)
         root = await self._file_root()
@@ -344,6 +382,9 @@ class LocalAgent:
             request,
             self.history,
             gateway_config=self.gateway,
+            context=(
+                shared_dialog_context() if isinstance(self.history, PostgresHistoryStore) else None
+            ),
             tools=tools,
             workspace=workspace,
             required_first_tool=required_tool,
@@ -375,7 +416,11 @@ class LocalAgent:
             ),
         )
         if required_tool == "github_my_repositories" and result.status != AgentStatus.CANCELLED:
-            tool_results = self.history.tool_results_for(request, required_tool)
+            if isinstance(self.history, PostgresHistoryStore):
+                messages = await self.history.load_run_messages(request)
+                tool_results = tool_result_contents(messages, required_tool)
+            else:
+                tool_results = self.history.tool_results_for(request, required_tool)
             if (listing := _repository_listing(tool_results)) is not None:
                 result = AgentResult(request.task_id, AgentStatus.COMPLETED, listing)
         if result.status != AgentStatus.COMPLETED:
@@ -583,6 +628,11 @@ async def _run(args: argparse.Namespace) -> int:
             text += f"\nGitHub: {origin}"
         return text
 
+    async def git_overview() -> str:
+        if worktrees is None:
+            return 'Сначала выбери проект командой /project "путь к папке".'
+        return await worktrees.overview()
+
     if open_at_startup:
         await open_project(workspace_root.path)
     await prepare_gateway(gateway, docker=container[0] if container is not None else None)
@@ -668,10 +718,20 @@ async def _run(args: argparse.Namespace) -> int:
             banner += ("GitHub: режим аккаунта.",)
             if github_login is not None:
                 banner += (f"Подключён GitHub-аккаунт @{github_login}.",)
+        history: DevelopmentHistoryStore | PostgresHistoryStore = DevelopmentHistoryStore()
+        owner = _OWNER
+        conversation_id = None
+        if os.environ.get("ASSISTANT_TELEGRAM_USER_ID", "").strip():
+            telegram_id, owner = telegram_owner(os.environ)
+            conversation_id = telegram_conversation_id(telegram_id)
+            history = await integrations.enter_async_context(
+                open_console_history(MemoryDatabaseConfig.from_env())
+            )
+            banner += ("История: общий диалог Telegram и CLI.",)
         return await run_console(
             LocalAgent(
                 gateway,
-                DevelopmentHistoryStore(),
+                history,
                 tools + reminder_tools,
                 sandbox,
                 workspace_root,
@@ -679,8 +739,10 @@ async def _run(args: argparse.Namespace) -> int:
                 active_checkout if args.git or clones is not None else None,
                 project_command if args.git else None,
                 calendar=saved_calendar,
+                git_overview=git_overview if args.git else None,
             ),
-            owner=_OWNER,
+            owner=owner,
+            conversation_id=conversation_id,
             banner=banner,
         )
 

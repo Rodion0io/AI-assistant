@@ -29,6 +29,19 @@ from .tools import (
     timestamp,
 )
 
+_WEB_SEARCH_REQUEST = re.compile(
+    r"^\s*(?:(?:пожалуйста|можешь)[,\s]+)*"
+    r"(?:(?:найди|найти|поищи|поискать|проверь|проверить|посмотри|посмотреть)"
+    r"\s+(?:(?:информацию|сведения)\s+)?(?:в\s+(?:интернете|сети)|онлайн)"
+    r"|погугли|search\s+(?:the\s+web|online))\b",
+    re.IGNORECASE,
+)
+
+
+def is_web_search_request(text: str) -> bool:
+    return _WEB_SEARCH_REQUEST.match(text) is not None
+
+
 TSU = "https://intime.tsu.ru/api/web"
 TOMSK = ZoneInfo("Asia/Tomsk")
 _GITHUB = "https://api.github.com"

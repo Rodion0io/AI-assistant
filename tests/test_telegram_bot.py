@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendMessage, SendRichMessage
-from aiogram.types import Update
+from aiogram.types import Update, WebhookInfo
 
 from assistant.core import (
     AgentRequest,
@@ -18,13 +21,121 @@ from assistant.core import (
     HistoryStoreError,
     OperationError,
 )
+from assistant.dev_cli import run_session
 from assistant.harness import telegram_bot
+from assistant.harness.channels import telegram_conversation_id
 from assistant.harness.gateway import GatewayConfig
 from assistant.harness.memory import MemoryDatabaseConfig
+from assistant.harness.memory.commands import memory_command
+from assistant.harness.memory.long_term import MemoryKind
 from assistant.harness.telegram_bot import TelegramConfig, build_dispatcher
 
 TOKEN = "123456:example-test-token"
 OWNER = 42
+
+
+@pytest.mark.asyncio
+async def test_remember_preserves_every_preference_in_the_message() -> None:
+    memory = AsyncMock()
+    content = "Я люблю мороженое и автомобили"
+    request = AgentRequest("task", "owner", "telegram:42", f"Запомни {content}")
+    assert await memory_command(memory, request) == f"Запомнил: {content}"
+    memory.save.assert_awaited_once_with(
+        "owner",
+        content,
+        kind=MemoryKind.PREFERENCE,
+        source_conversation_id="telegram:42",
+        source_task_id="task",
+    )
+    memory.list_recent.return_value = [type("Entry", (), {"content": content})()]
+    query = AgentRequest("next", "owner", "telegram:42", "что я люблю?")
+    assert await memory_command(memory, query) == f"Сохранённые предпочтения:\n• {content}"
+    english = AgentRequest("other", "owner", "telegram:42", "what do i like?")
+    assert await memory_command(memory, english) == f"Saved preferences:\n• {content}"
+
+
+@pytest.mark.asyncio
+async def test_cli_uses_the_same_dialogue_as_telegram(replies: list[SendMessage]) -> None:
+    requests: list[AgentRequest] = []
+
+    async def ask(request: AgentRequest) -> AgentResult:
+        requests.append(request)
+        return AgentResult(request.task_id, AgentStatus.COMPLETED, "Готово")
+
+    config = TelegramConfig(TOKEN, OWNER, "owner")
+    async with Bot(TOKEN) as bot:
+        await build_dispatcher(config, ask, unexpected_count).feed_update(
+            bot, update(1, "Я люблю мороженое")
+        )
+    lines = iter(["Что я люблю?", "/exit"])
+    errors: list[str] = []
+    assert (
+        await run_session(
+            AsyncMock(run=AsyncMock(side_effect=ask)),
+            read_line=AsyncMock(side_effect=lambda _: next(lines)),
+            write=lambda _: None,
+            write_error=errors.append,
+            owner=config.user_id,
+            conversation_id=telegram_conversation_id(config.owner_id),
+        )
+        == 0
+    )
+    assert not errors
+    assert len(requests) == 2
+    assert {(req.user_id, req.conversation_id) for req in requests} == {("owner", "telegram:42")}
+    assert requests[0].task_id != requests[1].task_id
+
+
+@pytest.mark.asyncio
+async def test_bot_routes_web_search_and_tsu_schedule_to_their_tools(
+    monkeypatch: pytest.MonkeyPatch, replies: list[SendMessage]
+) -> None:
+    @asynccontextmanager
+    async def open_calendar() -> AsyncIterator[None]:
+        yield None
+
+    async def poll(dispatcher: Dispatcher, bot: Bot, **_kwargs: object) -> None:
+        await dispatcher.feed_update(bot, update(1, "Найди в интернете документацию Python"))
+        await dispatcher.feed_update(bot, update(2, "Привет"))
+        await dispatcher.feed_update(
+            bot, update(3, "Найди в интернете расписание группы 972303 на 7 декабря 2026 года")
+        )
+
+    run = AsyncMock(
+        side_effect=lambda request, *_args, **_kwargs: AgentResult(
+            request.task_id, AgentStatus.COMPLETED, "Готово"
+        )
+    )
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+    monkeypatch.setattr(telegram_bot, "open_calendar", open_calendar)
+    monkeypatch.setattr(telegram_bot, "MemoryDatabase", lambda _: AsyncMock())
+    monkeypatch.setattr(
+        Bot,
+        "get_webhook_info",
+        AsyncMock(
+            return_value=WebhookInfo(url="", has_custom_certificate=False, pending_update_count=0)
+        ),
+    )
+    monkeypatch.setattr(Dispatcher, "start_polling", poll)
+    monkeypatch.setattr(telegram_bot, "run_agent", run)
+
+    assert (
+        await telegram_bot._serve(
+            TelegramConfig(TOKEN, OWNER, "owner"),
+            GatewayConfig("http://gateway/v1/chat/completions", "model", "test-key"),
+            MemoryDatabaseConfig("postgresql://test@localhost/test"),
+        )
+        == 0
+    )
+    search, normal, schedule = run.await_args_list
+    assert {tool.definition.name for tool in search.kwargs["tools"]} == {
+        "web_search",
+        "tsu_schedule",
+    }
+    assert search.kwargs["required_first_tool"] == "web_search"
+    assert normal.kwargs["required_first_tool"] is None
+    assert schedule.kwargs["required_first_tool"] == "tsu_schedule"
+    assert [reply.text for reply in replies] == ["🌐 Поиск выполнен.\n\nГотово", "Готово", "Готово"]
 
 
 async def unexpected_count(_user_id: str, _conversation_id: str) -> int:
@@ -179,6 +290,7 @@ async def test_dialog_sends_markdown_or_keeps_the_complete_plain_reply(
     [
         ("history_timeout", "Не удалось сохранить ответ"),
         ("history_conflict", "Не удалось сохранить ответ"),
+        ("revision_conflict", "История изменилась во время ответа"),
         ("budget_exceeded", "Исчерпан бюджет"),
     ],
 )
@@ -193,7 +305,7 @@ async def test_failed_turn_is_not_replayed(
         error = OperationError(failure, "private dependency detail")
         if failure == "history_timeout":
             raise HistoryStoreError(error)
-        if failure == "history_conflict":
+        if failure in {"history_conflict", "revision_conflict"}:
             raise HistoryConflictError(error)
         return AgentResult(request.task_id, AgentStatus.FAILED, error=error)
 
@@ -209,31 +321,20 @@ async def test_failed_turn_is_not_replayed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflicts", [1, 2])
-async def test_bot_retries_a_stale_history_revision_once(
-    replies: list[SendMessage], conflicts: int
+async def test_queue_reads_current_dialogue_without_submitting_task(
+    replies: list[SendMessage],
 ) -> None:
-    requests: list[AgentRequest] = []
-
-    async def ask(request: AgentRequest) -> AgentResult:
-        requests.append(request)
-        if len(requests) <= conflicts:
-            raise HistoryConflictError(OperationError("revision_conflict", "private detail"))
-        return AgentResult(request.task_id, AgentStatus.COMPLETED, "Ответ с учётом свежей истории")
-
-    dispatcher = build_dispatcher(TelegramConfig(TOKEN, OWNER, "owner"), ask, unexpected_count)
-    async with Bot(TOKEN) as bot:
-        await dispatcher.feed_update(bot, update(1, "Привет"))
-
-    assert len(requests) == 2
-    assert requests[0] == requests[1]
-    assert len(replies) == 1
-    expected = (
-        "Ответ с учётом свежей истории"
-        if conflicts == 1
-        else "История снова изменилась во время ответа. Отправьте сообщение ещё раз."
+    ask = AsyncMock()
+    describe_queue = AsyncMock(return_value="• 12345678 — ожидает")
+    dispatcher = build_dispatcher(
+        TelegramConfig(TOKEN, OWNER, "owner"), ask, unexpected_count, describe_queue=describe_queue
     )
-    assert replies[0].text == expected
+    async with Bot(TOKEN) as bot:
+        await dispatcher.feed_update(bot, update(1, "/queue"))
+        await dispatcher.feed_update(bot, update(2, "/queue", sender=123))
+    ask.assert_not_awaited()
+    describe_queue.assert_awaited_once_with("owner", "telegram:42")
+    assert [reply.text for reply in replies] == ["• 12345678 — ожидает"]
 
 
 @pytest.mark.asyncio

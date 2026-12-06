@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime
 
@@ -44,7 +45,7 @@ from assistant.core.agent import CoreAgent
 from assistant.core.tools import ToolRegistry
 
 from .gateway import GatewayConfig, UsageLedger, create_metered_llm_client
-from .memory import LongTermMemory, memory_tools
+from .memory import LongTermMemory, PostgresHistoryStore, memory_tools
 from .observability import TraceEventSink, mark_error, span
 from .workspace import LiveWorkspace
 
@@ -207,45 +208,56 @@ async def run_agent(
 ) -> AgentResult:
     """Run one Core agent request through the configured LiteLLM gateway."""
 
-    registry = ToolRegistry()
-    configured_tools = (*(memory_tools(long_term) if long_term is not None else ()), *tools)
-    for tool in configured_tools:
-        registry.register(tool)
-    allowed = tuple(tool.definition.name for tool in configured_tools)
-    if calendar is not None:
-        allowed += register_calendar_tools(registry, calendar, stage_calendar_draft)
-        instructions += f"\n\n{CALENDAR_INSTRUCTIONS}"
-        if calendar_now is not None:
-            instructions += (
-                f"\nТекущее время пользователя {calendar_now.isoformat(timespec='minutes')}. "
-                f"Его часовой пояс {calendar_now.tzinfo}."
+    async with AsyncExitStack() as stack:
+        ticket = None
+        if isinstance(history_store, PostgresHistoryStore):
+            ticket = await stack.enter_async_context(history_store.queue.turn(request))
+            reply = await history_store.memory_reply(request)
+            if reply is not None:
+                ticket.status = AgentStatus.COMPLETED
+                return AgentResult(request.task_id, AgentStatus.COMPLETED, reply)
+
+        registry = ToolRegistry()
+        configured_tools = (*(memory_tools(long_term) if long_term is not None else ()), *tools)
+        for tool in configured_tools:
+            registry.register(tool)
+        allowed = tuple(tool.definition.name for tool in configured_tools)
+        if calendar is not None:
+            allowed += register_calendar_tools(registry, calendar, stage_calendar_draft)
+            instructions += f"\n\n{CALENDAR_INSTRUCTIONS}"
+            if calendar_now is not None:
+                instructions += (
+                    f"\nТекущее время пользователя {calendar_now.isoformat(timespec='minutes')}. "
+                    f"Его часовой пояс {calendar_now.tzinfo}."
+                )
+
+        labels = {"task_id": request.task_id}
+        with span("agent.run", {**labels, "openinference.span.kind": "AGENT"}) as run_span:
+            agent_config = AgentConfig(
+                model=gateway_config.model,
+                instructions=await build_instructions(request, instructions, long_term),
+                llm_timeout_s=gateway_config.timeout_s,
+                allowed_tool_names=allowed,
+                context=context,
             )
 
-    labels = {"task_id": request.task_id}
-    with span("agent.run", {**labels, "openinference.span.kind": "AGENT"}) as run_span:
-        agent_config = AgentConfig(
-            model=gateway_config.model,
-            instructions=await build_instructions(request, instructions, long_term),
-            llm_timeout_s=gateway_config.timeout_s,
-            allowed_tool_names=allowed,
-            context=context,
-        )
-
-        async with create_metered_llm_client(
-            gateway_config,
-            ledger=ledger,
-            labels=labels,
-            required_first_tool=required_first_tool,
-        ) as llm_client:
-            agent = CoreAgent(
-                config=agent_config,
-                llm_client=_RunLLM(llm_client, workspace, required_first_tool),
-                history_store=history_store,
-                tool_registry=registry,
-                event_sink=TraceEventSink(run_span),
-            )
-            result = await agent.run(request)
-        run_span.set_attribute("agent.status", str(result.status))
-        if result.status != AgentStatus.COMPLETED:
-            mark_error(run_span, result.error.code if result.error else "agent_failed")
+            async with create_metered_llm_client(
+                gateway_config,
+                ledger=ledger,
+                labels=labels,
+                required_first_tool=required_first_tool,
+            ) as llm_client:
+                agent = CoreAgent(
+                    config=agent_config,
+                    llm_client=_RunLLM(llm_client, workspace, required_first_tool),
+                    history_store=history_store,
+                    tool_registry=registry,
+                    event_sink=TraceEventSink(run_span),
+                )
+                result = await agent.run(request)
+            run_span.set_attribute("agent.status", str(result.status))
+            if result.status != AgentStatus.COMPLETED:
+                mark_error(run_span, result.error.code if result.error else "agent_failed")
+        if ticket is not None:
+            ticket.status = result.status
         return result

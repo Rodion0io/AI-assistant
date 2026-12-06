@@ -80,6 +80,26 @@ CREATE TABLE IF NOT EXISTS agent_runs (
         REFERENCES conversations (user_id, conversation_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS dialogue_tasks (
+    position bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    task_id text NOT NULL UNIQUE,
+    user_id text NOT NULL,
+    conversation_id text NOT NULL,
+    status text NOT NULL DEFAULT 'queued' CHECK (
+        status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')
+    ),
+    queued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    started_at timestamptz,
+    finished_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS dialogue_tasks_pending
+    ON dialogue_tasks (user_id, conversation_id, position)
+    WHERE status IN ('queued', 'running');
+
+CREATE INDEX IF NOT EXISTS dialogue_tasks_recent
+    ON dialogue_tasks (user_id, conversation_id, position DESC);
+
 CREATE TABLE IF NOT EXISTS memory_items (
     id uuid PRIMARY KEY,
     user_id text NOT NULL,
