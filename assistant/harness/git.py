@@ -47,7 +47,6 @@ _READ = {
     "log": ("log", "-n", "15", "--oneline"),
     "branches": ("branch", "--all", "--list"),
 }
-_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,119}")
 _WORKTREE_NAME = re.compile(r"worktree-[a-z0-9-]{1,42}-[a-f0-9]{12}")
 _ADMIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 _REMOTE_OPERATIONS = ("fetch", "pull", "push")
@@ -56,6 +55,7 @@ _ORIGIN = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+?)(?:\.git)?/?",
     re.IGNORECASE,
 )
+_ESCAPED_GITHUB_URL = re.compile(r"https\\://github\.com/", re.IGNORECASE)
 _REPOSITORY_MENTION = re.compile(
     r"(?<![\w./:@-])(?:https://github\.com/)?"
     r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+/?(?![\w./-])",
@@ -64,7 +64,7 @@ _REPOSITORY_MENTION = re.compile(
 
 
 def _repository(value: str) -> str | None:
-    value = value.strip()
+    value = _ESCAPED_GITHUB_URL.sub("https://github.com/", value.strip())
     match = _ORIGIN.fullmatch(
         value if "://" in value or "@" in value else f"https://github.com/{value}"
     )
@@ -75,6 +75,7 @@ def _repository(value: str) -> str | None:
 
 def github_repository_hint(text: str, *, allow_slug: bool = False) -> str | None:
     """Extract one unambiguous repository reference from the owner's turn."""
+    text = _ESCAPED_GITHUB_URL.sub("https://github.com/", text)
     matches = {
         repo.casefold(): repo
         for match in _REPOSITORY_MENTION.finditer(text)
@@ -161,7 +162,12 @@ def _linked_gitdir(root: Path, admin: Path) -> bool:
 
 
 def _branch(value: str) -> str:
-    if _BRANCH.fullmatch(value) is None:
+    if (
+        not value
+        or len(value) > 120
+        or value.startswith("-")
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
         raise CapabilityError("invalid_arguments", "Use a branch name or commit SHA.")
     return value
 
@@ -184,6 +190,15 @@ def _operation(name: str, args: Arguments) -> str:
 def _git_tool(
     name: str, execute: Handler, binding: WorkspaceBinding, *, origin: str | None = None
 ) -> Tool:
+    if name == "git_create_branch":
+        return CapabilityTool(
+            name,
+            "Create one local branch from the current commit in the selected Git repository.",
+            {"branch": text_property(120)},
+            ["branch"],
+            execute,
+            binding=binding,
+        )
     if name == "git_worktree":
         return CapabilityTool(
             name,
@@ -218,9 +233,9 @@ def _git_tool(
         default = f" Current origin: {origin}." if origin else ""
         return CapabilityTool(
             name,
-            "Publish the current local branch. Use the existing origin or the user's GitHub URL."
-            + default,
-            {"repository": repository_field},
+            "Publish the named local branch, or the checked-out branch if branch is omitted. "
+            "Use the existing origin or the user's GitHub URL." + default,
+            {"repository": repository_field, "branch": text_property(120)},
             [],
             execute,
             binding=binding,
@@ -350,13 +365,17 @@ class DockerGit:
         if operation in _READ:
             return _git_output(await self._execute((*self._local, *_READ[operation])))
         if operation not in _REMOTE_OPERATIONS:
-            return _git_output(
+            result = _git_output(
                 await self._execute(
                     (*self._local, *self._local_write(operation, args)), writable=True
                 )
             )
+            if operation == "create_branch":
+                result["branch"] = argument_text(args, "branch")
+            return result
 
         target = origin
+        branch = None
         if operation == "push":
             if not self.publish:
                 raise CapabilityError("git_publish_disabled", "Start the CLI with --git-publish.")
@@ -386,10 +405,12 @@ class DockerGit:
                 raise CapabilityError(
                     "git_remote_not_configured", "Set ASSISTANT_GITHUB_TOKEN for push."
                 )
+            if "branch" in args:
+                branch = _branch(argument_text(args, "branch"))
         if target is None:
             raise CapabilityError("git_remote_not_configured", "Use a GitHub origin.")
 
-        return _git_output(
+        result = _git_output(
             await self._execute(
                 (
                     "python3",
@@ -397,11 +418,15 @@ class DockerGit:
                     operation,
                     f"https://github.com/{target}.git",
                     *(() if self.admin is None else (f"/common/worktrees/{self.admin.name}",)),
+                    *(() if branch is None else (f"--branch={branch}",)),
                 ),
                 writable=operation != "push",
                 network=True,
             )
         )
+        if operation == "push":
+            result.update(repository=target, branch=branch)
+        return result
 
     def _local_write(self, operation: str, args: Arguments) -> tuple[str, ...]:
         if operation == "stage":
@@ -551,8 +576,8 @@ class GitWorktrees:
     async def _create(self, args: Arguments) -> str:
         branch = _branch(argument_text(args, "branch"))
         base = _branch(argument_text(args, "base")) if "base" in args else "HEAD"
-        slug = re.sub(r"[^a-z0-9-]", "-", branch.lower())[:42]
-        name = f"worktree-{slug}-{sha256(branch.encode('ascii')).hexdigest()[:12]}"
+        slug = re.sub(r"[^a-z0-9-]", "-", branch.lower())[:42].strip("-") or "branch"
+        name = f"worktree-{slug}-{sha256(branch.encode('utf-8')).hexdigest()[:12]}"
         root = await asyncio.to_thread(self._reserve, name)
         mount = f"/linked/{name}"
         try:
@@ -633,7 +658,7 @@ class GitClones:
     docker: Path
     image: str
     workspace: Path
-    token: str = field(repr=False)
+    token: str | None = field(repr=False)
     publish: bool = False
     author: tuple[str, str] | None = None
     active: str | None = field(default=None, init=False)
@@ -685,6 +710,18 @@ class GitClones:
             raise CapabilityError("git_origin_changed", "Адрес origin клона изменился.")
         return runner
 
+    async def _repository_worktrees(self, repository: str) -> GitWorktrees:
+        runner = await self._checkout(repository)
+        key = repository.casefold()
+        if key not in self._worktrees:
+            self._worktrees[key] = GitWorktrees(runner)
+        return self._worktrees[key]
+
+    async def overview(self, repository: str) -> str:
+        async with self._lock:
+            worktrees = await self._repository_worktrees(repository)
+            return await worktrees.overview()
+
     @staticmethod
     def _publish_clone(candidate: Path, destination: Path) -> None:
         if not _ordinary_directory(candidate / ".git"):
@@ -692,6 +729,44 @@ class GitClones:
         if os.path.lexists(destination):
             raise CapabilityError("git_clone_conflict", "Папка репозитория уже занята.")
         candidate.rename(destination)
+
+    async def _clone_repository(self, repository: str) -> dict[str, JsonValue]:
+        """Prepare a clone while holding the collection lock."""
+        collection = await asyncio.to_thread(self._collection)
+        destination = self._destination(collection, repository)
+        existing = await asyncio.to_thread(os.path.lexists, destination)
+        if existing:
+            await self._checkout(repository)
+        else:
+            temporary = await asyncio.to_thread(TemporaryDirectory, prefix="clone-", dir=collection)
+            try:
+                candidate = await asyncio.to_thread(Path(temporary.name).resolve, strict=True)
+                if candidate.parent != collection or destination.parent != collection:
+                    raise CapabilityError("git_workspace_unavailable", "Папка клона недоступна.")
+                _git_output(
+                    await _run_git_container(
+                        self.docker,
+                        self.image,
+                        candidate,
+                        (
+                            "python3",
+                            "/usr/local/lib/assistant/git_transfer.py",
+                            "clone",
+                            f"https://github.com/{repository}.git",
+                        ),
+                        writable=True,
+                        network=True,
+                        token=self.token,
+                    )
+                )
+                await asyncio.to_thread(self._publish_clone, candidate, destination)
+            finally:
+                await asyncio.to_thread(temporary.cleanup)
+        return {
+            "repository": repository,
+            "path": str(destination.relative_to(self.workspace)),
+            "already_cloned": existing,
+        }
 
     def clone_tool(self, binding: WorkspaceBinding, approved_repository: str | None) -> Tool:
         async def execute(args: Arguments, _: ToolContext) -> dict[str, JsonValue]:
@@ -708,48 +783,9 @@ class GitClones:
                 )
 
             async with self._lock:
-                collection = await asyncio.to_thread(self._collection)
-                destination = self._destination(collection, approved_repository)
-                existing = await asyncio.to_thread(os.path.lexists, destination)
-                if existing:
-                    await self._checkout(approved_repository)
-                else:
-                    temporary = await asyncio.to_thread(
-                        TemporaryDirectory, prefix="clone-", dir=collection
-                    )
-                    try:
-                        candidate = await asyncio.to_thread(
-                            Path(temporary.name).resolve, strict=True
-                        )
-                        if candidate.parent != collection or destination.parent != collection:
-                            raise CapabilityError(
-                                "git_workspace_unavailable", "Папка клона недоступна."
-                            )
-                        _git_output(
-                            await _run_git_container(
-                                self.docker,
-                                self.image,
-                                candidate,
-                                (
-                                    "python3",
-                                    "/usr/local/lib/assistant/git_transfer.py",
-                                    "clone",
-                                    f"https://github.com/{approved_repository}.git",
-                                ),
-                                writable=True,
-                                network=True,
-                                token=self.token,
-                            )
-                        )
-                        await asyncio.to_thread(self._publish_clone, candidate, destination)
-                    finally:
-                        await asyncio.to_thread(temporary.cleanup)
+                result = await self._clone_repository(approved_repository)
                 self.active = approved_repository
-            return {
-                "repository": approved_repository,
-                "path": str(destination.relative_to(self.workspace)),
-                "already_cloned": existing,
-            }
+                return result
 
         return CapabilityTool(
             "git_clone",
@@ -769,8 +805,18 @@ class GitClones:
                     "No local GitHub clone is selected.",
                 )
             async with self._lock:
-                runner = await self._checkout(repository)
-                worktrees = self._worktrees.setdefault(repository.casefold(), GitWorktrees(runner))
+                try:
+                    worktrees = await self._repository_worktrees(repository)
+                except CapabilityError as exc:
+                    if (
+                        exc.code != "git_checkout_required"
+                        or name != "git_create_branch"
+                        or approved_repository is None
+                    ):
+                        raise
+                    _branch(argument_text(args, "branch"))
+                    await self._clone_repository(repository)
+                    worktrees = await self._repository_worktrees(repository)
                 result = await worktrees._perform(
                     name, args, repository, approved_target=approved_repository
                 )

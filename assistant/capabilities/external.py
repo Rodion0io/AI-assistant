@@ -1,4 +1,4 @@
-"""Read-only clients for the websites used by the assistant's native tools."""
+"""HTTP clients for the websites used by the assistant's native tools."""
 
 from __future__ import annotations
 
@@ -518,6 +518,73 @@ def external_tools(
 
 def _github_auth_headers(token: str) -> dict[str, str]:
     return {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"}
+
+
+def github_create_branch_tool(
+    client: httpx.AsyncClient,
+    repository: str,
+    token: str,
+    binding: WorkspaceBinding,
+    *,
+    allow_base: bool = False,
+) -> Tool:
+    repo = _repo_path(repository)
+    headers = _github_auth_headers(token)
+
+    async def execute(args: Arguments, _: ToolContext) -> dict[str, JsonValue]:
+        branch = argument_text(args, "branch")
+        endpoint = f"{repo}/git"
+        if allow_base and "base" in args:
+            base = argument_text(args, "base")
+        else:
+            metadata = _object(await request_json(client, repo, headers=headers))
+            default_branch = metadata.get("default_branch")
+            if not isinstance(default_branch, str) or not default_branch:
+                raise _invalid_response()
+            base = default_branch
+        if base in (".", "..") or len(base) > 250:
+            raise CapabilityError("invalid_arguments", "Укажи название исходной ветки.")
+        source = _object(
+            await request_json(
+                client, f"{endpoint}/ref/heads/{quote(base, safe='')}", headers=headers
+            )
+        )
+        sha = _object(source.get("object")).get("sha")
+        if source.get("ref") != f"refs/heads/{base}" or not isinstance(sha, str):
+            raise _invalid_response()
+        if re.fullmatch(r"[a-fA-F0-9]{40}", sha) is None:
+            raise _invalid_response()
+        reference = f"refs/heads/{branch}"
+        result = _object(
+            await request_json(
+                client,
+                f"{endpoint}/refs",
+                headers=headers,
+                method="POST",
+                json_body={"ref": reference, "sha": sha},
+            )
+        )
+        if result.get("ref") != reference:
+            raise _invalid_response()
+        return {
+            "repository": repository,
+            "branch": branch,
+            "base": base,
+            "url": f"https://github.com/{repository}/tree/{quote(branch)}",
+        }
+
+    properties = {"branch": text_property(120)}
+    if allow_base:
+        properties["base"] = text_property(250)
+    return CapabilityTool(
+        "github_create_branch",
+        f"Create a branch directly on GitHub in {repository}. "
+        "Use the requested branch name. Omit base unless the user names a source branch.",
+        properties,
+        ["branch"],
+        execute,
+        binding=binding,
+    )
 
 
 async def github_account_login(client: httpx.AsyncClient, token: str) -> str:

@@ -31,6 +31,9 @@ def main() -> None:
         r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+\.git", url
     ):
         raise SystemExit("Expected a GitHub origin and a supported Git operation.")
+    named_branch = None
+    if operation == "push" and layout and layout[-1].startswith("--branch="):
+        named_branch = f"refs/heads/{layout.pop().removeprefix('--branch=')}"
     if layout and (
         len(layout) != 1
         or operation == "clone"
@@ -67,7 +70,11 @@ def main() -> None:
         )
         return
 
-    branch = git(*local, "symbolic-ref", "HEAD", env=local_env, capture=True)
+    if named_branch is None:
+        branch = git(*local, "symbolic-ref", "HEAD", env=local_env, capture=True)
+    else:
+        git(*local, "check-ref-format", named_branch, env=local_env)
+        branch = named_branch
     if not branch.startswith("refs/heads/"):
         raise SystemExit("Select a local branch before transferring it.")
     remote_branch = branch.removeprefix("refs/heads/")
@@ -78,7 +85,9 @@ def main() -> None:
     )
     remote = (*remote_options, f"--git-dir={TRANSFER}")
     if operation == "push":
-        head = git(*local, "rev-parse", "--verify", "HEAD^{commit}", env=local_env, capture=True)
+        head = git(
+            *local, "show-ref", "--hash", "--verify", "--", branch, env=local_env, capture=True
+        )
         git(*remote, "update-ref", branch, head, env=network_env)
         git(
             *remote,

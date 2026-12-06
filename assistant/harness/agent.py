@@ -51,6 +51,7 @@ from .workspace import LiveWorkspace
 
 DEFAULT_INSTRUCTIONS = "Ты персональный ИИ-ассистент."
 _FIRST_TOOL_OUTPUT_TOKENS = 256
+_BRANCH_TOOL_OUTPUT_TOKENS = 1536
 
 MEMORY_INSTRUCTIONS = (
     "У тебя есть долговременная память. Когда пользователь сообщает устойчивые сведения о "
@@ -123,14 +124,27 @@ class _RunLLM:
                 raise LLMError(
                     OperationError("required_tool_unavailable", "Required tool is missing.")
                 )
-            budget = (
-                768
-                if self._required_first_tool == "github_my_repositories"
-                else _FIRST_TOOL_OUTPUT_TOKENS
-            )
+            budget = _FIRST_TOOL_OUTPUT_TOKENS
+            if self._required_first_tool == "github_my_repositories":
+                budget = 768
+            elif self._required_first_tool in {
+                "git_create_branch",
+                "github_create_branch",
+                "git_push",
+                "git_clone",
+            }:
+                # Qwen can use part of the output budget for reasoning before the tool call.
+                budget = _BRANCH_TOOL_OUTPUT_TOKENS
             return selected, budget
         if messages[-1].role == MessageRole.TOOL:
             self._require_tool_result(messages)
+            if self._required_first_tool in {
+                "git_create_branch",
+                "github_create_branch",
+                "git_push",
+                "git_clone",
+            }:
+                return (), None
         return tools, None
 
     def _require_tool_result(self, messages: Sequence[Message]) -> None:
