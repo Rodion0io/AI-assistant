@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
-from assistant.core import JsonValue, OperationError, ToolContext, ToolDefinition, ToolResult
+from assistant.core import JsonValue, OperationError, Tool, ToolContext, ToolDefinition, ToolResult
 from assistant.core.tools import ToolRegistry
 
 from .google_calendar_auth import (
@@ -31,6 +31,8 @@ __all__ = [
     "CalendarEventDraft",
     "GoogleCalendarClient",
     "GoogleCalendarError",
+    "calendar_draft_tool",
+    "calendar_event_preview",
     "open_calendar",
     "register_calendar_tools",
 ]
@@ -367,7 +369,12 @@ def register_calendar_tools(
     registry.register(_CalendarTool(listing, client.list_events))
     if stage is None:
         return (listing.name,)
+    drafting = calendar_draft_tool(stage)
+    registry.register(drafting)
+    return listing.name, drafting.definition.name
 
+
+def calendar_draft_tool(stage: Callable[[CalendarEventDraft], None]) -> Tool:
     async def prepare(arguments: Mapping[str, JsonValue]) -> dict[str, object]:
         stage(
             CalendarEventDraft(
@@ -386,7 +393,7 @@ def register_calendar_tools(
         "maxLength": 40,
         "description": (
             "RFC 3339 timestamp with UTC offset, or YYYY-MM-DD for an all-day event. "
-            "For an all-day event end is the first day after the event."
+            "For an all-day event end is the first day after the event. Omit time_zone."
         ),
     }
     drafting = _definition(
@@ -407,8 +414,29 @@ def register_calendar_tools(
         },
         ("summary", "start", "end"),
     )
-    registry.register(_CalendarTool(drafting, prepare))
-    return listing.name, drafting.name
+    return _CalendarTool(drafting, prepare)
+
+
+def calendar_event_preview(draft: CalendarEventDraft, code: str) -> str:
+    if len(draft.start) == 10:
+        last_day = (date.fromisoformat(draft.end) - timedelta(days=1)).isoformat()
+        when = (
+            f"Весь день {draft.start}"
+            if draft.start == last_day
+            else f"Весь день с {draft.start} по {last_day}"
+        )
+    else:
+        when = f"Начало {draft.start}\nОкончание {draft.end}"
+    lines = [
+        "Черновик события в Google Календаре",
+        draft.summary,
+        when,
+        draft.time_zone,
+        draft.location,
+        draft.description,
+        f"Добавить — /calendar_confirm {code}\nОтменить — /calendar_cancel",
+    ]
+    return "\n\n".join(line for line in lines if line)
 
 
 @asynccontextmanager

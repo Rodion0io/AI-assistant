@@ -10,22 +10,32 @@ import re
 import sqlite3
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler  # type: ignore[import-untyped]
 
 from assistant.capabilities.desktop import DesktopNotifier
 from assistant.capabilities.external import (
+    TOMSK,
     GoogleCalendar,
     external_tools,
     github_account_login,
     github_account_tools,
     github_write_tool,
+)
+from assistant.capabilities.google_calendar import (
+    CalendarEventDraft,
+    GoogleCalendarClient,
+    GoogleCalendarError,
+    calendar_draft_tool,
+    calendar_event_preview,
+    open_calendar,
 )
 from assistant.capabilities.reminders import Reminders
 from assistant.capabilities.tools import CapabilityError
@@ -81,6 +91,8 @@ _PROJECT_ACTION = re.compile(
     r"сделай\s+(?:пушь?|push|коммит)|покажи\s+(?:ветку|статус|изменения|текущую\s+ветку))\b)",
     re.IGNORECASE,
 )
+_CALENDAR_CREATE = re.compile(r"\b(?:создай|добавь|запиши|запланируй|поставь)\b", re.IGNORECASE)
+_CALENDAR_SUBJECT = re.compile(r"\b(?:календар\w*|событи\w*)\b", re.IGNORECASE)
 
 
 def _full_github_list(text: str) -> bool:
@@ -145,7 +157,30 @@ class LocalAgent:
     scoped_tools: Callable[[WorkspaceBinding, str], tuple[Tool, ...]] | None = None
     active_checkout: Callable[[], Path | None] | None = None
     project_command: Callable[[str], Awaitable[str]] | None = None
+    calendar: GoogleCalendarClient | None = None
     _checkout_root: WorkspaceRoot | None = field(default=None, init=False)
+    _pending_event: tuple[str, CalendarEventDraft] | None = field(default=None, init=False)
+
+    async def _calendar_command(self, command: str, argument: str) -> str:
+        if command == "/calendar_cancel":
+            if self._pending_event is None:
+                return "Нет черновика события для отмены."
+            self._pending_event = None
+            return "Добавление события отменено."
+        if self.calendar is None:
+            return "Для записи подключи Google Календарь через google_calendar_auth."
+        if self._pending_event is None or argument.strip() != self._pending_event[0]:
+            return "Используй код из актуального предпросмотра."
+        _, draft = self._pending_event
+        self._pending_event = None
+        try:
+            async with asyncio.timeout(15):
+                url = await self.calendar.publish(draft)
+        except GoogleCalendarError as exc:
+            return str(exc)
+        except TimeoutError:
+            return "Google не подтвердил запись. Проверь календарь перед повтором."
+        return f"Событие добавлено\n{url}"
 
     async def _file_root(self) -> WorkspaceRoot | None:
         try:
@@ -166,6 +201,10 @@ class LocalAgent:
             return None
 
     async def run(self, request: AgentRequest) -> AgentResult:
+        command, _, argument = request.text.strip().partition(" ")
+        if command in {"/calendar_confirm", "/calendar_cancel"}:
+            text = await self._calendar_command(command, argument)
+            return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
         project_argument = await asyncio.to_thread(
             _project_argument, request.text, enabled=self.project_command is not None
         )
@@ -195,6 +234,22 @@ class LocalAgent:
         root = await self._file_root()
         workspace = LiveWorkspace(binding, root) if root is not None else None
         tools = self.tools
+        drafts: list[CalendarEventDraft] = []
+        calendar_instructions = ""
+        creating_event = bool(
+            _CALENDAR_CREATE.search(request.text) and _CALENDAR_SUBJECT.search(request.text)
+        )
+        if creating_event:
+            self._pending_event = None
+        if self.calendar is not None:
+            tools += (calendar_draft_tool(drafts.append),)
+            calendar_instructions = (
+                "Чтобы добавить событие в Google Календарь, вызови google_calendar_draft_event. "
+                "Используй дату из запроса и время по Томску. Если время или дата неоднозначны, "
+                "уточни их перед вызовом. Для события на весь день укажи саму дату и "
+                "следующий день как конец, без часового пояса. Событие появится после "
+                "отдельного подтверждения в CLI. "
+            )
         repo_instructions = ""
         if workspace is None:
             repo_instructions = (
@@ -306,11 +361,17 @@ class LocalAgent:
                 "Для каждого занятия укажи время начала и конца по Томску, название, "
                 "место и подгруппу, если они указаны. "
                 "При ошибке инструмента сообщи, что расписание получить не удалось. "
+                "Для событий личного Google Календаря используй calendar_events. "
+                "События с пометкой «Нет заголовка» включай в расписание с их временем. "
+                "Сообщай об отсутствии событий только при пустом списке events. "
+                "При ошибке передай сообщение инструмента. "
+                f"Текущее время в Томске: {datetime.now(TOMSK).isoformat(timespec='seconds')}. "
                 "Shell использует постоянный каталог промежуточных файлов /workspace; "
                 "файлы папки пользователя доступны через read_file и list_directory. "
                 "Если рабочий файл изменился, перечитай его перед выводами. "
                 f"Текущее время UTC: {datetime.now(UTC).isoformat(timespec='seconds')}. "
                 + repo_instructions
+                + calendar_instructions
             ),
         )
         if required_tool == "github_my_repositories" and result.status != AgentStatus.CANCELLED:
@@ -328,6 +389,21 @@ class LocalAgent:
                     result, error=replace(result.error, message=f"[web_search] {message}")
                 )
             return result
+        if drafts:
+            code = token_hex(4)
+            self._pending_event = (code, drafts[-1])
+            return replace(result, text=calendar_event_preview(drafts[-1], code))
+        if creating_event:
+            if self.calendar is None:
+                text = "Для записи подключи Google Календарь через google_calendar_auth."
+            elif result.text and result.text.rstrip().endswith("?"):
+                text = f"Событие пока не записано.\n\n{result.text}"
+            else:
+                text = (
+                    "Событие пока не записано. Укажи название, дату и время "
+                    "или напиши «на весь день»."
+                )
+            return replace(result, text=text)
         if search_required:
             result = replace(result, text="[web_search] Поиск выполнен.\n\n" + (result.text or ""))
         if workspace is not None and await workspace.changed_paths(current_run=True):
@@ -512,11 +588,19 @@ async def _run(args: argparse.Namespace) -> int:
     await prepare_gateway(gateway, docker=container[0] if container is not None else None)
 
     async with (
+        AsyncExitStack() as integrations,
         httpx.AsyncClient(timeout=8, follow_redirects=False) as client,
         _reminder_session(
             args.reminder_db if args.reminders is not False else None
         ) as reminder_tools,
     ):
+        calendar = _google_calendar()
+        saved_calendar = None
+        if calendar is None:
+            try:
+                saved_calendar = await integrations.enter_async_context(open_calendar())
+            except GoogleCalendarError as exc:
+                print(f"Google Календарь: {exc}", file=sys.stderr)
         github_login = None
         if args.github_account:
             assert github_token is not None
@@ -529,7 +613,8 @@ async def _run(args: argparse.Namespace) -> int:
             brave_key=os.environ.get("BRAVE_SEARCH_API_KEY"),
             searxng_base_url=os.environ.get("SEARXNG_BASE_URL", "").strip() or None,
             github_token=github_token,
-            calendar=_google_calendar(),
+            calendar=calendar,
+            saved_calendar=saved_calendar,
         )
 
         def bind_scoped_tools(binding: WorkspaceBinding, owner_input: str) -> tuple[Tool, ...]:
@@ -573,6 +658,8 @@ async def _run(args: argparse.Namespace) -> int:
             "AI Assistant. Локальный сеанс. /exit — завершить.",
             f"Файлы для чтения: {workspace_root.path}",
         )
+        if calendar is not None or saved_calendar is not None:
+            banner += ("Google Календарь: авторизация загружена.",)
         if args.git:
             banner += ('Выбрать проект: /project "путь к папке".',)
             if worktrees is not None:
@@ -591,6 +678,7 @@ async def _run(args: argparse.Namespace) -> int:
                 bind_scoped_tools if args.git or args.github_account else None,
                 active_checkout if args.git or clones is not None else None,
                 project_command if args.git else None,
+                calendar=saved_calendar,
             ),
             owner=_OWNER,
             banner=banner,

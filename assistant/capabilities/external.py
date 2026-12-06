@@ -17,6 +17,7 @@ import httpx
 
 from assistant.core import JsonValue, Tool, ToolContext, WorkspaceBinding
 
+from .google_calendar import GoogleCalendarClient, GoogleCalendarError
 from .tools import (
     Arguments,
     CapabilityError,
@@ -131,6 +132,7 @@ def external_tools(
     searxng_base_url: str | None = None,
     github_token: str | None = None,
     calendar: GoogleCalendar | None = None,
+    saved_calendar: GoogleCalendarClient | None = None,
 ) -> tuple[Tool, ...]:
     github_headers = {
         "Accept": "application/vnd.github+json",
@@ -242,13 +244,49 @@ def external_tools(
         return {"results": items[:limit], "has_more": len(rows) == 50 or len(items) > limit}
 
     async def calendar_events(args: Arguments, _: ToolContext) -> dict[str, JsonValue]:
-        if calendar is None:
+        if calendar is None and saved_calendar is None:
             raise CapabilityError(
-                "service_not_configured", "Configure personal Google Calendar OAuth."
+                "service_not_configured",
+                "Подключи Google Календарь через assistant.capabilities.google_calendar_auth "
+                "и перезапусти CLI.",
             )
         start, end = (timestamp(argument_text(args, key)) for key in ("start", "end"))
         if not timedelta() < end - start <= timedelta(days=93):
             raise CapabilityError("invalid_range", "Provide a calendar range up to 93 days.")
+        limit = argument_int(args, "limit", 10)
+        if calendar is None:
+            assert saved_calendar is not None
+            try:
+                listing = await saved_calendar.list_events(
+                    {"start": start.isoformat(), "end": end.isoformat(), "limit": limit}
+                )
+            except GoogleCalendarError as exc:
+                raise CapabilityError(exc.code, str(exc)) from None
+            rows = _rows(listing["events"])
+            timezone = _text(listing["time_zone"])
+            has_more = bool(listing["next_page_token"])
+            url_field = "url"
+        else:
+            listing = await read_configured_calendar(calendar, start, end, limit)
+            rows = _rows(listing.get("items", []))
+            timezone = _text(listing.get("timeZone"))
+            has_more = bool(listing.get("nextPageToken"))
+            url_field = "htmlLink"
+        events: list[JsonValue] = []
+        for data in rows[:limit]:
+            item = _object(data)
+            event = _select(item, {"title": "summary", "location": "location", "url": url_field})
+            if not event["title"]:
+                event["title"] = "(Нет заголовка)"
+            for key in ("start", "end"):
+                point = _object(item.get(key, {}))
+                event[key] = _text(point.get("dateTime", point.get("date")))
+            events.append(event)
+        return {"events": events, "timezone": timezone, "has_more": has_more}
+
+    async def read_configured_calendar(
+        calendar: GoogleCalendar, start: datetime, end: datetime, limit: int
+    ) -> dict[str, object]:
         token_result = _object(
             await request_json(
                 client,
@@ -269,8 +307,7 @@ def external_tools(
         ):
             raise _invalid_response()
         path = quote(calendar.calendar_id, safe="")
-        limit = argument_int(args, "limit", 10)
-        listing = _object(
+        return _object(
             await request_json(
                 client,
                 f"https://www.googleapis.com/calendar/v3/calendars/{path}/events",
@@ -285,19 +322,6 @@ def external_tools(
                 },
             )
         )
-        events: list[JsonValue] = []
-        for data in _rows(listing.get("items", []))[:limit]:
-            item = _object(data)
-            event = _select(item, {"title": "summary", "location": "location", "url": "htmlLink"})
-            for key in ("start", "end"):
-                point = _object(item.get(key, {}))
-                event[key] = _text(point.get("dateTime", point.get("date")))
-            events.append(event)
-        return {
-            "events": events,
-            "timezone": _text(listing.get("timeZone")),
-            "has_more": bool(listing.get("nextPageToken")),
-        }
 
     faculty_limit = asyncio.Semaphore(6)
     faculty_cache: dict[str, tuple[float, Sequence[object]]] = {}
@@ -447,7 +471,8 @@ def external_tools(
         ),
         CapabilityTool(
             "calendar_events",
-            "Read personal Google Calendar events. Use ISO timestamps with offsets.",
+            "Read personal Google Calendar events, including untitled events. "
+            "Use ISO timestamps with offsets.",
             {
                 "start": text_property(45),
                 "end": text_property(45),

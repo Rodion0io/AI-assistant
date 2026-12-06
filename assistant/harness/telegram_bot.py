@@ -23,6 +23,7 @@ from aiogram.utils.token import TokenValidationError, validate_token
 
 from assistant.capabilities.google_calendar import (
     CalendarEventDraft,
+    calendar_event_preview,
     open_calendar,
 )
 from assistant.capabilities.google_calendar_auth import GoogleCalendarError
@@ -94,20 +95,6 @@ async def _answer(message: Message, text: str) -> bool:
         logger.warning("Telegram не принял исходящее сообщение.")
         return False
     return True
-
-
-def _calendar_preview(draft: CalendarEventDraft, code: str) -> str:
-    lines = [
-        "Событие в основном календаре Google",
-        draft.summary,
-        f"Начало {draft.start}",
-        f"Окончание {draft.end}",
-        draft.time_zone,
-        draft.location,
-        draft.description,
-        f"Добавить — /calendar_confirm {code}\nОтменить — /calendar_cancel",
-    ]
-    return "\n\n".join(line for line in lines if line)
 
 
 def build_dispatcher(
@@ -192,7 +179,7 @@ def build_dispatcher(
         if isinstance(result, CalendarEventDraft):
             pending_calendar = None
             code = token_hex(4)
-            if await _answer(message, _calendar_preview(result, code)):
+            if await _answer(message, calendar_event_preview(result, code)):
                 pending_calendar = (code, result)
         elif result.status == AgentStatus.COMPLETED:
             await _answer(message, (result.text or "").strip() or "Ассистент вернул пустой ответ.")
