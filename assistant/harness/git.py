@@ -141,12 +141,22 @@ def _worktree_admin(common: Path, name: str) -> Path:
     return admin
 
 
+def _metadata_target(path: Path, prefix: str = "") -> Path:
+    metadata = _metadata(path)
+    value = metadata.removeprefix(prefix)
+    if not metadata.startswith(prefix) or not value or any(ord(char) < 32 for char in value):
+        raise ValueError("Invalid linked worktree path.")
+    return Path(os.path.abspath(path.parent / value))
+
+
 def _linked_gitdir(root: Path, admin: Path) -> bool:
+    common = admin.parent.parent
     return (
         _ordinary_absolute_directory(root)
-        and _worktree_admin(admin.parent.parent, admin.name) == admin
-        and _metadata(root / ".git") == f"gitdir: {admin.as_posix()}"
-        and _metadata(admin / "gitdir") == (root / ".git").as_posix()
+        and common.name == ".git"
+        and _worktree_admin(common, admin.name) == admin
+        and _metadata_target(root / ".git", "gitdir: ") == admin
+        and _metadata_target(admin / "gitdir") == root / ".git"
     )
 
 
@@ -275,7 +285,17 @@ class DockerGit:
             or re.fullmatch(r"sha256:[a-f0-9]{64}", self.image) is None
         ):
             raise ValueError("Укажи обычный корень репозитория и доверенный Docker Runtime.")
+        if self.admin is None and not _ordinary_directory(self.root / ".git"):
+            try:
+                admin = _metadata_target(self.root / ".git", "gitdir: ")
+            except (OSError, ValueError):
+                raise ValueError("В выбранной папке нет рабочей копии Git.") from None
+            object.__setattr__(self, "admin", admin)
         self._check_git_directory()
+
+    @property
+    def common_dir(self) -> Path:
+        return self.root / ".git" if self.admin is None else self.admin.parent.parent
 
     def _check_git_directory(self) -> None:
         if self.admin is not None:
@@ -293,6 +313,11 @@ class DockerGit:
         if self.admin is None:
             return _LOCAL
         return (*_LOCAL[:-2], f"--git-dir=/common/worktrees/{self.admin.name}", _LOCAL[-1])
+
+    async def check(self) -> None:
+        result = await self._execute((*self._local, "rev-parse", "--is-inside-work-tree"))
+        if result.code or result.stdout.strip() != "true":
+            raise CapabilityError("git_workspace_unavailable", "Рабочая копия Git недоступна.")
 
     async def origin(self) -> str | None:
         result = await self._execute(
@@ -405,7 +430,7 @@ class DockerGit:
         except ValueError as exc:
             raise CapabilityError("git_workspace_unavailable", str(exc)) from None
         if self.admin is not None:
-            mounts += ((self.admin.parent.parent, "/common"),)
+            mounts += ((self.common_dir, "/common"),)
         return await _run_git_container(
             self.docker,
             self.image,
@@ -428,8 +453,9 @@ class GitWorktrees:
     def _collection(self, *, create: bool = False) -> Path:
         if not _ordinary_absolute_directory(self.primary.root):
             raise ValueError("Invalid primary checkout directory.")
-        parent = self.primary.root.parent / ".assistant-worktrees"
-        repository_id = sha256(os.fsencode(self.primary.root)).hexdigest()[:16]
+        repository = self.primary.common_dir.parent.resolve(strict=True)
+        parent = repository.parent / ".assistant-worktrees"
+        repository_id = sha256(os.fsencode(repository)).hexdigest()[:16]
         for directory in (parent, parent / repository_id):
             if create:
                 directory.mkdir(exist_ok=True)
@@ -443,14 +469,12 @@ class GitWorktrees:
         if _WORKTREE_NAME.fullmatch(name) is None:
             raise ValueError("Invalid worktree name.")
         path = self._collection() / name
-        prefix = f"gitdir: {(self.primary.root / '.git' / 'worktrees').as_posix()}/"
         if not _ordinary_absolute_directory(path):
             raise ValueError("Worktree does not exist.")
-        pointer = _metadata(path / ".git")
-        if not pointer.startswith(prefix):
+        runner = replace(self.primary, root=path, admin=None)
+        if runner.admin is None or runner.common_dir != self.primary.common_dir:
             raise ValueError("Worktree does not belong to this repository.")
-        admin = _worktree_admin(self.primary.root / ".git", pointer[len(prefix) :])
-        return replace(self.primary, root=path, admin=admin)
+        return runner
 
     @property
     def active_root(self) -> Path:
@@ -479,6 +503,8 @@ class GitWorktrees:
                     runner = self._runner(entry.name)
                 except (OSError, ValueError):
                     continue
+                if runner.root == self.primary.root:
+                    continue
                 names.append(entry.name)
                 details.append(self._detail(entry.name, runner))
         return {"active": self.active, "worktrees": names, "details": details}
@@ -491,13 +517,15 @@ class GitWorktrees:
         return root
 
     def _finish(self, root: Path, mount: str) -> None:
-        marker, admin_prefix = root / ".git", "gitdir: /repo/.git/worktrees/"
+        marker = root / ".git"
+        container_gitdir = "/repo/.git" if self.primary.admin is None else "/common"
+        admin_prefix = f"gitdir: {container_gitdir}/worktrees/"
         if not _ordinary_absolute_directory(root):
             raise ValueError("Worktree directory changed.")
         pointer = _metadata(marker)
         if not pointer.startswith(admin_prefix):
             raise ValueError("Invalid worktree metadata.")
-        admin = _worktree_admin(self.primary.root / ".git", pointer[len(admin_prefix) :])
+        admin = _worktree_admin(self.primary.common_dir, pointer[len(admin_prefix) :])
         back_pointer = admin / "gitdir"
         if _metadata(back_pointer) != f"{mount}/.git":
             raise ValueError("Invalid worktree back pointer.")

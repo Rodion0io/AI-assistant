@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -33,6 +33,7 @@ from assistant.core import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    OperationError,
     ShellPermission,
     Tool,
     WorkspaceBinding,
@@ -69,11 +70,69 @@ _GITHUB_LIST_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _GITHUB_LIST_ALL = re.compile(r"\b(?:все|всё|всех)\b", re.IGNORECASE)
+_PROJECT_COMMAND = re.compile(r"/project(?:\s+(.*))?", re.IGNORECASE)
+_PROJECT_REQUEST = re.compile(
+    r"(?:работай\s+с|выбери|открой)\s+"
+    r"(?:проект(?:ом)?|репозиторий|репозиторием)\s+по\s+пути\s+(.+)",
+    re.IGNORECASE,
+)
+_PROJECT_ACTION = re.compile(
+    r"\s+(?=(?:git|push|commit|status|diff|запушь|закоммить|"
+    r"сделай\s+(?:пушь?|push|коммит)|покажи\s+(?:ветку|статус|изменения|текущую\s+ветку))\b)",
+    re.IGNORECASE,
+)
 
 
 def _full_github_list(text: str) -> bool:
     request = _GITHUB_LIST_REQUEST.match(text)
     return request is not None and _GITHUB_LIST_ALL.search(request.group()) is not None
+
+
+def _split_project_argument(argument: str) -> tuple[str, str]:
+    if argument.startswith(("'", '"', "`")):
+        end = argument.find(argument[0], 1)
+        if end != -1:
+            return argument[: end + 1], argument[end + 1 :].strip()
+        return argument, ""
+    matches = tuple(_PROJECT_ACTION.finditer(argument))
+    if not matches or os.path.isdir(argument):
+        return argument, ""
+    for match in reversed(matches):
+        path = argument[: match.start()]
+        if os.path.isdir(path):
+            return path, argument[match.end() :]
+    first = matches[0]
+    return argument[: first.start()], argument[first.end() :]
+
+
+def _project_argument(text: str, *, enabled: bool) -> tuple[str, str] | None:
+    text = text.strip()
+    match = _PROJECT_COMMAND.fullmatch(text)
+    if match is None:
+        match = _PROJECT_REQUEST.fullmatch(text)
+    if match is not None:
+        return _split_project_argument(match.group(1) or "")
+    if text and Path(text.strip("'\"`")).is_absolute():
+        path, action = _split_project_argument(text)
+        if enabled or action:
+            return path, action
+    if _PROJECT_ACTION.match(" " + text) is not None:
+        for separator in re.finditer(r"\s+", text):
+            path = text[separator.end() :]
+            if Path(path.strip("'\"`")).is_absolute():
+                return path, text[: separator.start()].rstrip(" ,;:")
+    return None
+
+
+def _project_path(argument: str) -> Path:
+    argument = argument.strip()
+    if argument.startswith(("'", '"', "`")):
+        if len(argument) < 2 or argument[-1] != argument[0]:
+            raise ValueError("Закрой кавычку в пути к проекту.")
+        argument = argument[1:-1]
+    if not argument or any(ord(char) < 32 for char in argument):
+        raise ValueError("Укажи путь к каталогу проекта.")
+    return Path(argument).expanduser()
 
 
 @dataclass
@@ -85,6 +144,7 @@ class LocalAgent:
     workspace_root: WorkspaceRoot
     scoped_tools: Callable[[WorkspaceBinding, str], tuple[Tool, ...]] | None = None
     active_checkout: Callable[[], Path | None] | None = None
+    project_command: Callable[[str], Awaitable[str]] | None = None
     _checkout_root: WorkspaceRoot | None = field(default=None, init=False)
 
     async def _file_root(self) -> WorkspaceRoot | None:
@@ -106,6 +166,29 @@ class LocalAgent:
             return None
 
     async def run(self, request: AgentRequest) -> AgentResult:
+        project_argument = await asyncio.to_thread(
+            _project_argument, request.text, enabled=self.project_command is not None
+        )
+        if project_argument is not None:
+            if self.project_command is None:
+                return AgentResult(
+                    request.task_id,
+                    AgentStatus.FAILED,
+                    error=OperationError("git_project_disabled", "Запусти CLI с --git."),
+                )
+            try:
+                path, action = project_argument
+                text = await self.project_command(path)
+            except (OSError, ValueError) as exc:
+                message = str(exc) if isinstance(exc, ValueError) else "Папка проекта недоступна."
+                return AgentResult(
+                    request.task_id,
+                    AgentStatus.FAILED,
+                    error=OperationError("git_project_unavailable", message),
+                )
+            if not action:
+                return AgentResult(request.task_id, AgentStatus.COMPLETED, text)
+            request = replace(request, text=action)
         search_required = _WEB_SEARCH_REQUEST.match(request.text) is not None
         required_tool = "web_search" if search_required else None
         binding = WorkspaceBinding(request.task_id, request.user_id, request.conversation_id)
@@ -127,9 +210,14 @@ class LocalAgent:
             tools += self.scoped_tools(binding, request.text)
         tool_names = {tool.definition.name for tool in tools}
         if "git_commit" in tool_names:
+            if root is not None:
+                path = json.dumps(str(root.path), ensure_ascii=False)
+                repo_instructions += f"Активная рабочая папка (JSON): {path}. "
             repo_instructions += (
                 "Используй git для статуса, diff, индекса и веток, git_commit для коммита "
                 "из индекса и git_push для отправки текущей ветки. "
+                "Для локальных Git-операций бери репозиторий и origin из выбранной копии, "
+                "используя инструменты Git. Веб-поиск используй для внешних источников. "
                 "Сам выбирай порядок действий по запросу и результатам Git. Перед коммитом "
                 "проверь индекс и добавь только относящиеся к задаче файлы. "
                 "Если в индексе уже есть посторонние изменения, сначала сообщи об этом. "
@@ -137,6 +225,16 @@ class LocalAgent:
                 "вопрос ссылка уточняет ранее запрошенное действие. Если для push неизвестен "
                 "репозиторий, спроси его GitHub-ссылку и дождись ответа. "
                 "После успешного git_commit или git_push сообщи результат, не повторяй вызов. "
+            )
+        else:
+            action = (
+                "указать папку командой /project"
+                if self.project_command is not None
+                else "запустить CLI с --git"
+            )
+            repo_instructions += (
+                f"Если пользователь просит операцию с локальным Git, предложи {action}. "
+                "Shell работает в отдельном каталоге промежуточных файлов. "
             )
         if "git_worktree" in tool_names:
             repo_instructions += (
@@ -288,7 +386,28 @@ def _google_calendar() -> GoogleCalendar | None:
     )
 
 
-def _workspace(path: Path | None) -> WorkspaceRoot:
+class _NoGitRepository(ValueError):
+    pass
+
+
+def _git_root(start: Path) -> Path:
+    directory = start.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("Укажи папку проекта.")
+    for candidate in (directory, *directory.parents):
+        try:
+            (candidate / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        return candidate
+    raise _NoGitRepository(
+        "По этому пути нет рабочей копии Git. Укажи каталог репозитория или его подпапку."
+    )
+
+
+def _workspace(path: Path | None, *, git: bool = False) -> WorkspaceRoot:
+    if path is None and git:
+        path = _git_root(Path.cwd())
     if path is None:
         path = Path(".assistant-local/workspace")
         path.mkdir(parents=True, exist_ok=True)
@@ -330,8 +449,13 @@ async def _run(args: argparse.Namespace) -> int:
             await asyncio.Event().wait()
         return 0
 
+    try:
+        workspace_root = await asyncio.to_thread(_workspace, args.workspace, git=args.git)
+        open_at_startup = args.git
+    except _NoGitRepository:
+        workspace_root = await asyncio.to_thread(_workspace, None)
+        open_at_startup = False
     gateway = GatewayConfig.from_env()
-    workspace_root = await asyncio.to_thread(_workspace, args.workspace)
     github_token = os.environ.get("ASSISTANT_GITHUB_TOKEN", "").strip() or None
     if args.github_account and github_token is None:
         raise ValueError("Для --github-account задай ASSISTANT_GITHUB_TOKEN в локальном .env.")
@@ -341,10 +465,10 @@ async def _run(args: argparse.Namespace) -> int:
         else None
     )
     sandbox = container if args.shell is not False else None
-    git = None
-    worktrees = None
+    worktrees: GitWorktrees | None = None
     clones = None
-    origin = None
+    origin: str | None = None
+    author: tuple[str, str] | None = None
     if args.git or args.github_account:
         assert container is not None
         name = os.environ.get("ASSISTANT_GIT_AUTHOR_NAME", "").strip()
@@ -354,21 +478,37 @@ async def _run(args: argparse.Namespace) -> int:
                 "Укажи оба поля ASSISTANT_GIT_AUTHOR_NAME и ASSISTANT_GIT_AUTHOR_EMAIL."
             )
         author = (name, email) if name and email else None
-        if args.git:
-            git = DockerGit(
-                *container,
-                workspace_root.path,
-                github_token,
-                publish=args.git_publish,
-                author=author,
-            )
-            origin = await git.origin()
-            worktrees = GitWorktrees(git)
         if args.github_account:
             assert github_token is not None
             clones = GitClones(
                 *container, workspace_root.path, github_token, args.git_publish, author
             )
+
+    async def open_project(root: Path) -> None:
+        nonlocal worktrees, origin
+        assert container is not None
+        git = await asyncio.to_thread(
+            DockerGit, *container, root, github_token, publish=args.git_publish, author=author
+        )
+        await git.check()
+        detected_origin = await git.origin()
+        worktrees, origin = GitWorktrees(git), detected_origin
+
+    async def project_command(argument: str) -> str:
+        if argument:
+            path = await asyncio.to_thread(_git_root, _project_path(argument))
+            await open_project(path)
+        selected = worktrees
+        if selected is None:
+            return 'Проект пока не выбран. Введи /project "путь к папке".'
+        root = await asyncio.to_thread(lambda: selected.active_root)
+        text = f"Активный проект: {root}"
+        if origin is not None:
+            text += f"\nGitHub: {origin}"
+        return text
+
+    if open_at_startup:
+        await open_project(workspace_root.path)
     await prepare_gateway(gateway, docker=container[0] if container is not None else None)
 
     async with (
@@ -433,8 +573,10 @@ async def _run(args: argparse.Namespace) -> int:
             "AI Assistant. Локальный сеанс. /exit — завершить.",
             f"Файлы для чтения: {workspace_root.path}",
         )
-        if git is not None:
-            banner += (f"Репозиторий Git: {workspace_root.path}",)
+        if args.git:
+            banner += ('Выбрать проект: /project "путь к папке".',)
+            if worktrees is not None:
+                banner += (f"Репозиторий Git: {workspace_root.path}",)
         if args.github_account:
             banner += ("GitHub: режим аккаунта.",)
             if github_login is not None:
@@ -446,8 +588,9 @@ async def _run(args: argparse.Namespace) -> int:
                 tools + reminder_tools,
                 sandbox,
                 workspace_root,
-                bind_scoped_tools if git is not None or args.github_account else None,
-                active_checkout if worktrees is not None or clones is not None else None,
+                bind_scoped_tools if args.git or args.github_account else None,
+                active_checkout if args.git or clones is not None else None,
+                project_command if args.git else None,
             ),
             owner=_OWNER,
             banner=banner,
@@ -462,7 +605,9 @@ def main() -> int:
         help="enable isolated Docker shell (default: enabled)",
     )
     parser.add_argument("--workspace", type=Path, help="directory of files the owner can edit")
-    parser.add_argument("--git", action="store_true", help="enable Git for the selected worktree")
+    parser.add_argument(
+        "--git", action="store_true", help="enable Git for --workspace or the current checkout"
+    )
     parser.add_argument(
         "--git-publish", action="store_true", help="allow GitHub changes for origin"
     )
@@ -489,8 +634,6 @@ def main() -> int:
         args = parser.parse_args()
         if args.reminder_worker and (args.shell or args.git or args.github_account):
             parser.error("--shell, --git and --github-account require the interactive console")
-        if args.git and args.workspace is None:
-            parser.error("--git requires --workspace pointing to a repository root")
         if args.git_publish and not (args.git or args.github_account):
             parser.error("--git-publish requires --git or --github-account")
         return asyncio.run(_run(args))
